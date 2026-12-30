@@ -32,3 +32,8 @@ backend/thermal_simulation/simulations/*
 
 # Generated test datasheet uploads
 backend/uploads/datasheets/test_custom_mud_99_*.txt
+
+# Generated AI training artifacts (datasets, runs, checkpoints)
+backend/training/datasets/
+backend/training/runs/
+backend/training/outputs/

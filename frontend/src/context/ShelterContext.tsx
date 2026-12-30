@@ -12,7 +12,10 @@ import type {
   ArchitectProfile,
   ProjectSummary,
   ProjectDetailResponse,
-  CreateProjectInput
+  CreateProjectInput,
+  LayoutPlan,
+  FullAnalysisBundle,
+  FloorPlanDetectedRoom
 } from '../types';
 import {
   DEFAULT_SHELTER,
@@ -25,6 +28,11 @@ import {
   getThermalSimulationStatusApi,
   getThermalSimulationResultsApi,
   fetchRecommendationApi,
+  fetchFloorplanApi,
+  fetchLayoutPlanApi,
+  runFullAnalysisApi,
+  downloadAnalysisReportPdfApi,
+  triggerBlobDownload,
   getAuthToken,
   setAuthToken,
   fetchCurrentUserApi,
@@ -32,6 +40,54 @@ import {
   createArchitectProjectApi,
   updateArchitectProjectApi
 } from '../services/api';
+
+function designSignature(d: ShelterDesign): string {
+  const adv = d.advanced_settings || ({} as Partial<ShelterDesign['advanced_settings']>);
+  return JSON.stringify([
+    d.location_id,
+    d.shelter_type,
+    d.length_m,
+    d.width_m,
+    d.height_m,
+    d.orientation_deg,
+    d.wall_material_id,
+    d.roof_material_id,
+    d.insulation_id,
+    d.window_count,
+    d.window_width_m,
+    d.window_height_m,
+    d.glazing_id,
+    // Canonical defaults: the backend echoes back every field (e.g. `solar_absorptance_override: null`),
+    // so compare a fixed field list instead of the raw object to avoid false "stale" flags.
+    [
+      adv.solar_absorptance_override ?? null,
+      adv.internal_convection_coeff ?? 8,
+      adv.external_convection_coeff ?? 22,
+      adv.infiltration_rate_ach ?? 1,
+      adv.internal_heat_gain_w ?? 150,
+      adv.ground_coupling_factor ?? 0.7,
+      adv.time_step_sec ?? 3600
+    ]
+  ]);
+}
+
+function roomsSignature(rooms: FloorPlanDetectedRoom[] | null | undefined): string {
+  if (!rooms || rooms.length === 0) return 'none';
+  const r3 = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 1000) / 1000 : '');
+  return rooms
+    .map(r =>
+      [
+        r.id ?? '',
+        r.role ?? '',
+        r.name ?? '',
+        r.x_m != null ? r3(r.x_m) : r3(r.x_norm),
+        r.y_m != null ? r3(r.y_m) : r3(r.y_norm),
+        r.w_m != null ? r3(r.w_m) : r3(r.w_norm),
+        r.h_m != null ? r3(r.h_m) : r3(r.h_norm)
+      ].join(':')
+    )
+    .join('|');
+}
 
 export interface RunThermalOptions {
   simulationType?: 'steady_state' | 'transient';
@@ -53,7 +109,8 @@ function thermalToLegacySummary(res: ThermalSimulationResult): SimulationResult 
   const rPct = roofSurf?.heat_loss_percent ?? 0;
   const winPct = winSurf?.heat_loss_percent ?? 0;
   const gPct = floorSurf?.heat_loss_percent ?? 0;
-  const vPct = Math.max(0, Number((100 - (wPct + rPct + winPct + gPct)).toFixed(1)));
+  // Infiltration is part of the window boundary patch in the Elmer model.
+  const vPct = 0;
   const candidates = [
     { name: 'Roof', val: rPct },
     { name: 'Walls', val: wPct },
@@ -129,6 +186,14 @@ interface ShelterContextType {
   setComparisonResult: (res: ComparisonResponse | null) => void;
   isOnboardingOpen: boolean;
   setIsOnboardingOpen: (open: boolean) => void;
+  /** Opens the design wizard for signed-in users; guests are sent to login first. */
+  startDesign: () => void;
+  /** True when a guest was sent to login from a "start design" action. */
+  pendingDesignStart: boolean;
+  /** Continues into the design wizard after login when a design start was pending. */
+  resumeDesignAfterLogin: () => boolean;
+  /** Clears a pending design intent (e.g. when the guest leaves the login page). */
+  cancelDesignIntent: () => void;
   isComparisonOpen: boolean;
   setIsComparisonOpen: (open: boolean) => void;
   isReportOpen: boolean;
@@ -143,6 +208,21 @@ interface ShelterContextType {
   runThermalSimulation: (options?: RunThermalOptions) => Promise<ThermalSimulationResult>;
   runComparison: () => Promise<ComparisonResponse>;
   applyRecommendedDesign: (recDesign: ShelterDesign) => void;
+
+  // Phases 1-5: room review, layout/sun/materials plan, full Elmer analysis & 5-page PDF
+  reviewedRooms: FloorPlanDetectedRoom[] | null;
+  setReviewedRooms: (rooms: FloorPlanDetectedRoom[] | null) => void;
+  layoutPlan: LayoutPlan | null;
+  layoutError: string | null;
+  isPlanningLayout: boolean;
+  refreshLayoutPlan: (options?: { design?: ShelterDesign; rooms?: FloorPlanDetectedRoom[] | null }) => Promise<LayoutPlan | null>;
+  analysisBundle: FullAnalysisBundle | null;
+  analysisError: string | null;
+  isRunningAnalysis: boolean;
+  runFullAnalysis: (options?: { design?: ShelterDesign; rooms?: FloorPlanDetectedRoom[] | null }) => Promise<FullAnalysisBundle>;
+  isGeneratingReport: boolean;
+  generateReportPdf: (options?: { design?: ShelterDesign; rooms?: FloorPlanDetectedRoom[] | null }) => Promise<{ filename: string }>;
+  clearAnalysis: () => void;
 
   // Architect Workspace & Auth
   currentUser: ArchitectProfile | null;
@@ -168,6 +248,7 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [simulationStatus, setSimulationStatus] = useState<ThermalSimulationStatus | null>(null);
   const [comparisonResult, setComparisonResult] = useState<ComparisonResponse | null>(null);
   const [isOnboardingOpen, setIsOnboardingOpen] = useState<boolean>(false);
+  const [pendingDesignStart, setPendingDesignStart] = useState<boolean>(false);
   const [isComparisonOpen, setIsComparisonOpen] = useState<boolean>(false);
   const [isReportOpen, setIsReportOpen] = useState<boolean>(false);
   const [climates, setClimates] = useState<Climate[]>(DEFAULT_CLIMATES);
@@ -175,9 +256,21 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [hasSimulated, setHasSimulated] = useState<boolean>(false);
 
+  // Phases 1-5 state
+  const [reviewedRooms, setReviewedRooms] = useState<FloorPlanDetectedRoom[] | null>(null);
+  const [layoutPlan, setLayoutPlan] = useState<LayoutPlan | null>(null);
+  const [layoutError, setLayoutError] = useState<string | null>(null);
+  const [isPlanningLayout, setIsPlanningLayout] = useState<boolean>(false);
+  const [analysisBundle, setAnalysisBundle] = useState<FullAnalysisBundle | null>(null);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [isRunningAnalysis, setIsRunningAnalysis] = useState<boolean>(false);
+  const [isGeneratingReport, setIsGeneratingReport] = useState<boolean>(false);
+
   const unmountedRef = useRef<boolean>(false);
   const activeSimRunIdRef = useRef<number>(0);
   const inFlightSimRef = useRef<boolean>(false);
+  const analysisContextRef = useRef<{ designSig: string; roomsSig: string; analysisId: string } | null>(null);
+  const layoutRequestRef = useRef<number>(0);
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -253,15 +346,44 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setActivePage('workspace');
   };
 
+  // Starting a design always requires an account: guests are sent to login
+  // first and continue straight into the design wizard after signing in.
+  const startDesign = () => {
+    if (!currentUser && !authToken) {
+      setPendingDesignStart(true);
+      setActivePage('login');
+      return;
+    }
+    setPendingDesignStart(false);
+    setIsOnboardingOpen(true);
+  };
+
+  const resumeDesignAfterLogin = (): boolean => {
+    if (!pendingDesignStart) return false;
+    setPendingDesignStart(false);
+    setIsOnboardingOpen(true);
+    return true;
+  };
+
+  const cancelDesignIntent = () => setPendingDesignStart(false);
+
   const logout = () => {
     setAuthToken(null);
     setAuthTokenState(null);
     setCurrentUser(null);
+    setPendingDesignStart(false);
+    setIsOnboardingOpen(false);
     setCurrentProjectId(null);
     setActiveProjectSummary(null);
     setCurrentDesign(DEFAULT_SHELTER);
     setSimulationResult(null);
     setHasSimulated(false);
+    setReviewedRooms(null);
+    setLayoutPlan(null);
+    setLayoutError(null);
+    setAnalysisBundle(null);
+    setAnalysisError(null);
+    analysisContextRef.current = null;
     setActivePage('home');
   };
 
@@ -282,6 +404,24 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setCurrentDesign(detail.design);
       setCurrentProjectId(projectId);
       setActiveProjectSummary(detail.project);
+      // Drop analysis state from the previously open project and reload saved reviewed rooms.
+      setAnalysisBundle(null);
+      setAnalysisError(null);
+      setLayoutPlan(null);
+      setLayoutError(null);
+      analysisContextRef.current = null;
+      setReviewedRooms(null);
+      if (detail.design.floorplan_id) {
+        fetchFloorplanApi(detail.design.floorplan_id)
+          .then(fp => {
+            if (!unmountedRef.current) {
+              setReviewedRooms(fp.rooms && fp.rooms.length > 0 ? fp.rooms : null);
+            }
+          })
+          .catch(() => {
+            // Missing floor plan record simply means rooms must be re-reviewed in the wizard.
+          });
+      }
 
       if (detail.latest_thermal_simulation) {
         setThermalResult(detail.latest_thermal_simulation);
@@ -311,6 +451,21 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const created = await createArchitectProjectApi(input);
       setCurrentProjectId(created.id);
       setActiveProjectSummary(created);
+      setAnalysisBundle(null);
+      setAnalysisError(null);
+      setLayoutPlan(null);
+      setLayoutError(null);
+      setReviewedRooms(null);
+      analysisContextRef.current = null;
+      if (created.floorplan_id) {
+        fetchFloorplanApi(created.floorplan_id)
+          .then(fp => {
+            if (!unmountedRef.current) {
+              setReviewedRooms(fp.rooms && fp.rooms.length > 0 ? fp.rooms : null);
+            }
+          })
+          .catch(() => {});
+      }
 
       // Initialize currentDesign to this new project
       setCurrentDesign({
@@ -500,9 +655,169 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
       id: `shelter_${Date.now()}`,
       name: `${currentDesign.name} (Optimized)`
     });
-    setSimulationResult(comparisonResult?.recommended_result || null);
+    // Swap the displayed simulation results to the recommended design's
+    // verified Elmer run instead of leaving the baseline thermalResult in place.
+    const recommendedElmer =
+      comparisonResult?.recommended_elmer_result ?? analysisBundle?.modified.elmer_result ?? null;
+    const recommendedLegacy =
+      comparisonResult?.recommended_result ?? analysisBundle?.modified.legacy_result ?? null;
+    setThermalResult(recommendedElmer);
+    setSimulationResult(recommendedLegacy || (recommendedElmer ? thermalToLegacySummary(recommendedElmer) : null));
+    setHasSimulated(Boolean(recommendedElmer || recommendedLegacy));
     setIsComparisonOpen(false);
     setActivePage('results');
+  };
+
+  // -------------------------------------------------------------------------
+  // Phases 1-5: layout/sun/materials plan, full Elmer analysis, 5-page PDF
+  // -------------------------------------------------------------------------
+  const refreshLayoutPlan = async (options?: {
+    design?: ShelterDesign;
+    rooms?: FloorPlanDetectedRoom[] | null;
+  }): Promise<LayoutPlan | null> => {
+    const design = options?.design ?? currentDesign;
+    const rooms = options?.rooms !== undefined ? options.rooms : reviewedRooms;
+    const roomsForReq = rooms && rooms.length > 0 ? rooms : null;
+    const requestToken = ++layoutRequestRef.current;
+    setIsPlanningLayout(true);
+    setLayoutError(null);
+    try {
+      const plan = await fetchLayoutPlanApi({
+        design,
+        rooms: roomsForReq,
+        floorplanId: design.floorplan_id ?? null
+      });
+      if (!unmountedRef.current && layoutRequestRef.current === requestToken) {
+        setLayoutPlan(plan);
+      }
+      return plan;
+    } catch (e) {
+      if (!unmountedRef.current && layoutRequestRef.current === requestToken) {
+        setLayoutError(e instanceof Error ? e.message : 'Layout planning failed.');
+      }
+      return null;
+    } finally {
+      if (!unmountedRef.current && layoutRequestRef.current === requestToken) {
+        setIsPlanningLayout(false);
+      }
+    }
+  };
+
+  const runFullAnalysis = async (options?: {
+    design?: ShelterDesign;
+    rooms?: FloorPlanDetectedRoom[] | null;
+  }): Promise<FullAnalysisBundle> => {
+    const design = options?.design ?? currentDesign;
+    const rooms = options?.rooms !== undefined ? options.rooms : reviewedRooms;
+    const roomsForReq = rooms && rooms.length > 0 ? rooms : null;
+    setIsRunningAnalysis(true);
+    setAnalysisError(null);
+    try {
+      const bundle = await runFullAnalysisApi({
+        design,
+        rooms: roomsForReq,
+        floorplanId: design.floorplan_id ?? null
+      });
+      if (!unmountedRef.current) {
+        setAnalysisBundle(bundle);
+        analysisContextRef.current = {
+          designSig: designSignature(design),
+          roomsSig: roomsSignature(roomsForReq),
+          analysisId: bundle.analysis_id
+        };
+        // Keep the layout plan panel in sync with the bundle's authoritative plan.
+        setLayoutPlan({
+          design_id: bundle.design.id,
+          footprint: bundle.layout.footprint,
+          climate_profile: bundle.climate_profile,
+          sun_analysis: bundle.sun_analysis,
+          material_strategy: bundle.material_strategy,
+          existing_rooms: bundle.layout.existing_rooms,
+          proposed_rooms: bundle.layout.proposed_rooms,
+          existing_room_count: bundle.layout.existing_room_count,
+          proposed_room_count: bundle.layout.proposed_room_count,
+          room_guidance: bundle.layout.room_guidance,
+          modifications: bundle.layout.modifications,
+          modified_design: bundle.modified_design,
+          climate_id: bundle.climate.id,
+          climate_name: bundle.climate.name,
+          climate_source: {
+            data_type: bundle.climate.data_type,
+            source_name: bundle.climate.source_name,
+            source_reference: bundle.climate.source_reference,
+            design_day: bundle.climate.design_day,
+            latitude: bundle.climate.latitude,
+            longitude: bundle.climate.longitude,
+            altitude_m: bundle.climate.altitude_m
+          },
+          rooms_source: bundle.layout.existing_rooms.length > 0 ? 'reviewed_rooms' : 'none'
+        });
+      }
+      return bundle;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Full Elmer analysis failed.';
+      if (!unmountedRef.current) {
+        setAnalysisError(msg);
+      }
+      throw e;
+    } finally {
+      if (!unmountedRef.current) {
+        setIsRunningAnalysis(false);
+      }
+    }
+  };
+
+  const generateReportPdf = async (options?: {
+    design?: ShelterDesign;
+    rooms?: FloorPlanDetectedRoom[] | null;
+  }): Promise<{ filename: string }> => {
+    const design = options?.design ?? currentDesign;
+    const rooms = options?.rooms !== undefined ? options.rooms : reviewedRooms;
+    const roomsForReq = rooms && rooms.length > 0 ? rooms : null;
+    const dSig = designSignature(design);
+    const rSig = roomsSignature(roomsForReq);
+    setIsGeneratingReport(true);
+    setAnalysisError(null);
+    try {
+      // Reuse a cached Elmer bundle only when it was produced for the exact same design + rooms.
+      let analysisId: string | null = null;
+      const ctx = analysisContextRef.current;
+      if (ctx && ctx.designSig === dSig && ctx.roomsSig === rSig) {
+        analysisId = ctx.analysisId;
+      } else {
+        // Run the full baseline + modified Elmer analysis so the PDF is backed by fresh solver output.
+        const bundle = await runFullAnalysis({ design, rooms: roomsForReq });
+        analysisId = bundle.analysis_id;
+      }
+      const { blob, filename } = await downloadAnalysisReportPdfApi({
+        design,
+        rooms: roomsForReq,
+        floorplanId: design.floorplan_id ?? null,
+        analysisId
+      });
+      triggerBlobDownload(blob, filename);
+      return { filename };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : '6-page PDF report generation failed.';
+      if (!unmountedRef.current) {
+        setAnalysisError(msg);
+      }
+      throw e;
+    } finally {
+      if (!unmountedRef.current) {
+        setIsGeneratingReport(false);
+      }
+    }
+  };
+
+  const clearAnalysis = () => {
+    setAnalysisBundle(null);
+    setAnalysisError(null);
+    setLayoutPlan(null);
+    setLayoutError(null);
+    setIsPlanningLayout(false);
+    layoutRequestRef.current += 1;
+    analysisContextRef.current = null;
   };
 
   const addCustomClimate = (climate: Climate) => {
@@ -536,6 +851,10 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setComparisonResult,
         isOnboardingOpen,
         setIsOnboardingOpen,
+        startDesign,
+        pendingDesignStart,
+        resumeDesignAfterLogin,
+        cancelDesignIntent,
         isComparisonOpen,
         setIsComparisonOpen,
         isReportOpen,
@@ -550,6 +869,19 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
         runThermalSimulation,
         runComparison,
         applyRecommendedDesign,
+        reviewedRooms,
+        setReviewedRooms,
+        layoutPlan,
+        layoutError,
+        isPlanningLayout,
+        refreshLayoutPlan,
+        analysisBundle,
+        analysisError,
+        isRunningAnalysis,
+        runFullAnalysis,
+        isGeneratingReport,
+        generateReportPdf,
+        clearAnalysis,
         currentUser,
         authToken,
         currentProjectId,

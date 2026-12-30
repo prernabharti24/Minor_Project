@@ -362,7 +362,7 @@ def compute_surface_heat_transfer_from_vtu(
         0.5 * (min(zs) + max(zs)),
     )
 
-    # Parse exterior boundary elements grouped by physical surface ID
+    # Parse exterior boundary elements grouped by physical surface ID AND per-facade boundary ID
     bnd_to_surface = {
         1: "walls_envelope",
         2: "walls_envelope",
@@ -372,11 +372,23 @@ def compute_surface_heat_transfer_from_vtu(
         6: "floor_ground",
         7: "windows_glazing",
     }
+    bnd_to_element = {
+        1: ("back_wall", "Back Wall Exterior", (0.0, 0.0, -1.0)),
+        2: ("front_wall", "Front Wall Exterior", (0.0, 0.0, 1.0)),
+        3: ("left_wall", "Left Wall Exterior", (-1.0, 0.0, 0.0)),
+        4: ("right_wall", "Right Wall Exterior", (1.0, 0.0, 0.0)),
+        5: ("roof_deck", "Roof Assembly", (0.0, 1.0, 0.0)),
+        6: ("floor_ground", "Floor Slab & Ground", (0.0, -1.0, 0.0)),
+        7: ("windows_glazing", "Window / Infiltration Patch", (0.0, 0.0, 1.0)),
+    }
     ext_faces: Dict[str, List[Tuple[List[int], float, Tuple[float, float, float]]]] = {
         "walls_envelope": [],
         "roof_deck": [],
         "windows_glazing": [],
         "floor_ground": [],
+    }
+    elem_faces: Dict[str, List[Tuple[List[int], float, Tuple[float, float, float]]]] = {
+        k[0]: [] for k in bnd_to_element.values()
     }
     with open(bnd_path, "r", encoding="utf-8") as bf:
         for line in bf:
@@ -403,6 +415,8 @@ def compute_surface_heat_transfer_from_vtu(
             if out_dot < 0.0:
                 normal = (-normal[0], -normal[1], -normal[2])
             ext_faces[surf_id].append((nids, area, normal))
+            if btype in bnd_to_element:
+                elem_faces[bnd_to_element[btype][0]].append((nids, area, normal))
 
     for surf_id, flist in ext_faces.items():
         if not flist:
@@ -468,12 +482,18 @@ def compute_surface_heat_transfer_from_vtu(
 
     ext_areas = {s: sum(a for _, a, _ in flist) for s, flist in ext_faces.items()}
     int_areas = {s: sum(a for _, a in flist) for s, flist in int_faces.items()}
+    elem_areas = {e: sum(a for _, a, _ in flist) for e, flist in elem_faces.items()}
 
     q_weighted = {s: 0.0 for s in ext_faces}
     t_ext_weighted = {s: 0.0 for s in ext_faces}
     t_ext_min = {s: float("inf") for s in ext_faces}
     t_ext_max = {s: float("-inf") for s in ext_faces}
     t_int_weighted = {s: 0.0 for s in ext_faces}
+
+    elem_q_weighted = {e: 0.0 for e in elem_faces}
+    elem_t_ext_weighted = {e: 0.0 for e in elem_faces}
+    elem_last_q = {e: 0.0 for e in elem_faces}
+    elem_last_t = {e: 0.0 for e in elem_faces}
 
     timestep_series: Dict[str, List[float]] = {
         "walls_flux_w_m2": [],
@@ -559,6 +579,26 @@ def compute_surface_heat_transfer_from_vtu(
         timestep_series["roof_int_temp_c"].append(step_t_int_by_surf["roof_deck"])
         timestep_series["net_envelope_transfer_w"].append(sum(step_q_by_surf.values()))
 
+        # Integrate per-element directional heat flows (N/S/E/W walls, roof, floor, window)
+        for elem_id, flist in elem_faces.items():
+            if not flist or elem_areas[elem_id] <= 1e-12:
+                continue
+            eq_int = 0.0
+            et_int = 0.0
+            for nids, area, normal in flist:
+                n_verts = len(nids)
+                qx = sum(fluxes[nid_to_idx[n]][0] for n in nids) / n_verts
+                qy = sum(fluxes[nid_to_idx[n]][1] for n in nids) / n_verts
+                qz = sum(fluxes[nid_to_idx[n]][2] for n in nids) / n_verts
+                q_dot_n = qx * normal[0] + qy * normal[1] + qz * normal[2]
+                t_face = sum(temps[nid_to_idx[n]] for n in nids) / n_verts
+                eq_int += q_dot_n * area
+                et_int += t_face * area
+            elem_q_weighted[elem_id] += w * eq_int
+            elem_t_ext_weighted[elem_id] += w * (et_int / elem_areas[elem_id])
+            elem_last_q[elem_id] = eq_int
+            elem_last_t[elem_id] = et_int / elem_areas[elem_id]
+
     q_abs_total = sum(abs(q_weighted[s]) for s in ext_faces)
     surfaces: Dict[str, Dict[str, Any]] = {}
     for surf_id in ext_faces:
@@ -580,8 +620,36 @@ def compute_surface_heat_transfer_from_vtu(
             "heat_transfer_direction": direction,
         }
 
+    directional_heat_flows: List[Dict[str, Any]] = []
+    for _, (elem_id, label, outward_normal) in bnd_to_element.items():
+        area = elem_areas.get(elem_id, 0.0)
+        if area <= 1e-12:
+            continue
+        q_total = elem_q_weighted[elem_id]
+        q_flux = q_total / area
+        q_last = elem_last_q[elem_id]
+        q_last_flux = q_last / area
+        direction = "outward_loss" if q_total >= 0.0 else "inward_gain"
+        last_direction = "outward_loss" if q_last >= 0.0 else "inward_gain"
+        directional_heat_flows.append({
+            "element_id": elem_id,
+            "label": label,
+            "area_m2": round(area, 2),
+            "mean_exterior_temp_c": round(elem_t_ext_weighted[elem_id], 2),
+            "snapshot_exterior_temp_c": round(elem_last_t[elem_id], 2),
+            "heat_flux_w_m2": round(q_flux, 2),
+            "heat_transfer_w": round(q_total, 1),
+            "heat_transfer_direction": direction,
+            "snapshot_heat_flux_w_m2": round(q_last_flux, 2),
+            "snapshot_heat_transfer_w": round(q_last, 1),
+            "snapshot_direction": last_direction,
+            "outward_normal": list(outward_normal),
+            "source": "elmer_flux_solver_vtu",
+        })
+
     return {
         "surfaces": surfaces,
+        "directional_heat_flows": directional_heat_flows,
         "timestep_series": timestep_series,
         "last_vtu": last_vtu,
     }

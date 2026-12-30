@@ -15,7 +15,15 @@ import {
 import { LiveWeatherIndicator } from './LiveWeatherIndicator';
 
 export const Navbar: React.FC = () => {
-  const { activePage, setActivePage, hasSimulated, currentUser, logout } = useShelter();
+  const {
+    activePage,
+    setActivePage,
+    hasSimulated,
+    currentUser,
+    logout,
+    startDesign,
+    cancelDesignIntent,
+  } = useShelter();
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
   // Close mobile menu on page switch or window resize
@@ -75,7 +83,10 @@ export const Navbar: React.FC = () => {
               return (
                 <button
                   key={item.id}
-                  onClick={() => setActivePage(item.id)}
+                  onClick={() => {
+                    if (item.id === 'design') startDesign();
+                    else setActivePage(item.id);
+                  }}
                   className={`flex items-center space-x-1 xl:space-x-1.5 px-2 py-1.5 lg:px-2.5 lg:py-2 xl:px-3 rounded-lg text-xs lg:text-[13px] xl:text-sm font-semibold transition-all duration-150 whitespace-nowrap cursor-pointer ${
                     isActive
                       ? 'bg-forest text-white shadow-xs'
@@ -128,7 +139,10 @@ export const Navbar: React.FC = () => {
             ) : (
               /* ── Logged-out state: show Login button ── */
               <button
-                onClick={() => setActivePage('login')}
+                onClick={() => {
+                  cancelDesignIntent();
+                  setActivePage('login');
+                }}
                 className="flex items-center space-x-1.5 px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl bg-[#075C55] hover:bg-teal-dark text-white font-semibold text-xs sm:text-sm shadow-md hover:shadow-lg transition-all duration-200 active:scale-95 shrink-0 cursor-pointer"
                 title="Login"
               >
@@ -166,7 +180,8 @@ export const Navbar: React.FC = () => {
                 <button
                   key={item.id}
                   onClick={() => {
-                    setActivePage(item.id);
+                    if (item.id === 'design') startDesign();
+                    else setActivePage(item.id);
                     setIsMobileMenuOpen(false);
                   }}
                   className={`flex items-center space-x-2 px-3 py-2.5 rounded-xl text-xs font-semibold transition-all ${
@@ -213,6 +228,7 @@ export const Navbar: React.FC = () => {
             ) : (
               <button
                 onClick={() => {
+                  cancelDesignIntent();
                   setActivePage('login');
                   setIsMobileMenuOpen(false);
                 }}
@@ -234,7 +250,10 @@ export const Navbar: React.FC = () => {
           return (
             <button
               key={item.id}
-              onClick={() => setActivePage(item.id)}
+              onClick={() => {
+                if (item.id === 'design') startDesign();
+                else setActivePage(item.id);
+              }}
               className={`flex flex-col items-center py-1 px-2 text-xs font-medium rounded-md ${
                 isActive ? 'text-forest font-bold' : 'text-gray-500'
               }`}

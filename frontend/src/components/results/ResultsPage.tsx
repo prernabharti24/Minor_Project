@@ -1,13 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
-  ArrowRight,
   Cpu,
   Download,
   FileText,
   Flame,
   GitCompare,
-  Layers,
   Play,
   ShieldCheck,
   Sparkles,
@@ -19,13 +17,18 @@ import {
   fetchTemperatureGraphApi,
   getThermalSimulationDownloadUrl,
 } from '../../services/api';
+import type { ElmerHourlyPoint, HourlyPoint } from '../../types';
+import { LayoutPlanPanel } from './LayoutPlanPanel';
+import { VerificationPanel } from './VerificationPanel';
+import { HybridOptimizerPanel } from './HybridOptimizerPanel';
+
+type HourlyPointLike = ElmerHourlyPoint | HourlyPoint;
 
 export const ResultsPage: React.FC = () => {
   const {
     thermalResult,
     simulationResult,
     setActivePage,
-    runComparison,
     setIsComparisonOpen,
     setIsReportOpen,
     isLoading,
@@ -33,7 +36,6 @@ export const ResultsPage: React.FC = () => {
 
   const [graphUrl, setGraphUrl] = useState<string | null>(null);
   const [graphError, setGraphError] = useState<string | null>(null);
-  const [compareError, setCompareError] = useState<string | null>(null);
 
   const hourlySource = useMemo(
     () =>
@@ -111,14 +113,9 @@ export const ResultsPage: React.FC = () => {
     );
   }
 
-  const handleCompare = async () => {
-    setCompareError(null);
-    try {
-      await runComparison();
-      setIsComparisonOpen(true);
-    } catch (err) {
-      setCompareError(err instanceof Error ? err.message : 'Unable to generate envelope comparison.');
-    }
+  const handleCompare = () => {
+    // ComparisonModal runs the baseline vs climate-optimized Elmer verification when opened.
+    setIsComparisonOpen(true);
   };
 
   const simId = thermalResult?.simulation_id;
@@ -135,28 +132,54 @@ export const ResultsPage: React.FC = () => {
       : null;
 
   const isSteadyState = thermalResult?.simulation_type === 'steady_state';
-  const snapshot2am =
-    hourlySource.find(p => p.is_2am || p.hour === 2) ??
-    (isSteadyState && hourlySource.length === 1 ? hourlySource[0] : undefined);
-  const snapshotLabel = isSteadyState && snapshot2am ? `Snapshot @ ${snapshot2am.time_label}` : 'Critical 02:00 AM Indoor';
-  const snapshotTimeText = snapshot2am ? snapshot2am.time_label : '02:00';
+  const coldestPoint = thermalResult?.critical_points?.coldest_indoor;
+  const indoorOf = (p: HourlyPointLike | undefined): number | null => {
+    if (!p) return null;
+    const v = (p as any).indoor_temp_c ?? (p as any).indoor_temp;
+    return typeof v === 'number' && Number.isFinite(v) ? v : null;
+  };
+  const outdoorOf = (p: HourlyPointLike | undefined): number | null => {
+    if (!p) return null;
+    const v = (p as any).outdoor_temp_c ?? (p as any).outdoor_temp;
+    return typeof v === 'number' && Number.isFinite(v) ? v : null;
+  };
 
-  const temp2am: number | null =
-    snapshot2am && typeof ((snapshot2am as any).indoor_temp_c ?? (snapshot2am as any).indoor_temp) === 'number'
-      ? Number((snapshot2am as any).indoor_temp_c ?? (snapshot2am as any).indoor_temp)
+  let snapshotPoint: HourlyPointLike | undefined;
+  if (isSteadyState) {
+    snapshotPoint = hourlySource.length === 1 ? hourlySource[0] : undefined;
+  } else if (coldestPoint?.time_label) {
+    snapshotPoint = hourlySource.find(p => p.time_label === coldestPoint.time_label);
+  }
+  if (!snapshotPoint && !isSteadyState) {
+    snapshotPoint = hourlySource.reduce<HourlyPointLike | undefined>((best, p) => {
+      const t = indoorOf(p);
+      if (t === null) return best;
+      const b = indoorOf(best);
+      return b === null || t < b ? p : best;
+    }, undefined);
+  }
+  const snapshotTimeText =
+    snapshotPoint?.time_label ?? (isSteadyState ? '—' : coldestPoint?.time_label ?? '—');
+  const snapshotLabel = isSteadyState && snapshotPoint
+    ? `Snapshot @ ${snapshotPoint.time_label}`
+    : `Coldest Indoor Hour${snapshotPoint ? ` @ ${snapshotPoint.time_label}` : ''}`;
+
+  const tempAtCritical: number | null =
+    indoorOf(snapshotPoint) ??
+    (!isSteadyState && typeof coldestPoint?.value_c === 'number' && Number.isFinite(coldestPoint.value_c)
+      ? coldestPoint.value_c
       : !isSteadyState && typeof thermalResult?.indoor_temp_at_2am_c === 'number' && Number.isFinite(thermalResult.indoor_temp_at_2am_c)
       ? thermalResult.indoor_temp_at_2am_c
       : !isSteadyState && typeof simulationResult?.temp_at_2am === 'number' && Number.isFinite(simulationResult.temp_at_2am)
       ? simulationResult.temp_at_2am
-      : null;
-  const out2am: number | null =
-    snapshot2am && typeof ((snapshot2am as any).outdoor_temp_c ?? (snapshot2am as any).outdoor_temp) === 'number'
-      ? Number((snapshot2am as any).outdoor_temp_c ?? (snapshot2am as any).outdoor_temp)
-      : !isSteadyState && typeof thermalResult?.outdoor_temp_at_2am_c === 'number' && Number.isFinite(thermalResult.outdoor_temp_at_2am_c)
+      : null);
+  const outAtCritical: number | null =
+    outdoorOf(snapshotPoint) ??
+    (!isSteadyState && typeof thermalResult?.outdoor_temp_at_2am_c === 'number' && Number.isFinite(thermalResult.outdoor_temp_at_2am_c)
       ? thermalResult.outdoor_temp_at_2am_c
       : !isSteadyState && typeof simulationResult?.outdoor_temp_at_2am === 'number' && Number.isFinite(simulationResult.outdoor_temp_at_2am)
       ? simulationResult.outdoor_temp_at_2am
-      : null;
+      : null);
 
   const peakLossKw: number | null =
     typeof thermalResult?.peak_heat_loss_kw === 'number' && Number.isFinite(thermalResult.peak_heat_loss_kw)
@@ -197,11 +220,6 @@ export const ResultsPage: React.FC = () => {
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
-      {compareError && (
-        <div className="rounded-2xl border border-red-300 bg-red-50 px-4 py-3 text-xs text-red-900 font-semibold">
-          {compareError}
-        </div>
-      )}
       {/* Header & Action Controls */}
       <div className="bg-white rounded-3xl border border-[#E2DFD2] p-6 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div>
@@ -241,13 +259,6 @@ export const ResultsPage: React.FC = () => {
           >
             <Play className="w-3.5 h-3.5" />
             <span>Configure / Re-run</span>
-          </button>
-          <button
-            onClick={() => setActivePage('design')}
-            className="px-4 py-2 rounded-xl border border-[#D5D3C5] bg-[#FAF8F2] hover:bg-white text-xs font-bold text-forest flex items-center space-x-1.5 cursor-pointer"
-          >
-            <Layers className="w-3.5 h-3.5" />
-            <span>View 3D Thermal Contours</span>
           </button>
           <button
             onClick={handleCompare}
@@ -290,11 +301,11 @@ export const ResultsPage: React.FC = () => {
             <Activity className="w-4 h-4 text-sky-700" />
           </div>
           <div className="text-2xl font-bold text-sky-900 mt-2">
-            {temp2am !== null ? `${temp2am.toFixed(2)}°C` : 'N/A'}
+            {tempAtCritical !== null ? `${tempAtCritical.toFixed(2)}°C` : 'N/A'}
           </div>
           <div className="text-xs text-gray-500 mt-1">
-            {temp2am !== null && out2am !== null
-              ? `Outdoor @ ${snapshotTimeText}: ${out2am.toFixed(1)}°C (ΔT ${(temp2am - out2am).toFixed(1)} K)`
+            {tempAtCritical !== null && outAtCritical !== null
+              ? `Outdoor @ ${snapshotTimeText}: ${outAtCritical.toFixed(1)}°C (ΔT ${(tempAtCritical - outAtCritical).toFixed(1)} K)`
               : `Outdoor @ ${snapshotTimeText}: Unavailable`}
           </div>
         </div>
@@ -411,47 +422,121 @@ export const ResultsPage: React.FC = () => {
                 Area-averaged normal flux and surface-integrated transfer Q = ∫(q·n) dA from Elmer FluxSolver (+ loss, − gain); 1D steady-state U-value shown for reference.
               </p>
             </div>
-            <button
-              onClick={() => setActivePage('design')}
-              className="text-xs font-bold text-forest hover:text-earth inline-flex items-center space-x-1 cursor-pointer"
-            >
-              <span>Inspect on 3D Model</span>
-              <ArrowRight className="w-3.5 h-3.5" />
-            </button>
           </div>
 
           {thermalResult.surface_performance.length > 0 ? (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-[#E2DFD2] text-gray-500 uppercase text-[10px]">
-                    <th className="py-2.5 pr-4">Surface</th>
-                    <th className="py-2.5 px-3">Area (m²)</th>
-                    <th className="py-2.5 px-3">Thickness (m)</th>
-                    <th className="py-2.5 px-3">U-Value (W/m²K)</th>
-                    <th className="py-2.5 px-3">Ext Temp (°C)</th>
-                    <th className="py-2.5 px-3">Int Temp (°C)</th>
-                    <th className="py-2.5 px-3">Flux (W/m²)</th>
-                    <th className="py-2.5 px-3">Transfer (W)</th>
-                    <th className="py-2.5 pl-3">Transfer Share</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#F0EFE6]">
-                  {thermalResult.surface_performance.map(surf => (
-                    <tr key={surf.surface_id} className="hover:bg-[#FAF8F2]">
-                      <td className="py-2.5 pr-4 font-bold text-forest">{surf.name}</td>
-                      <td className="py-2.5 px-3">{surf.area_m2.toFixed(1)}</td>
-                      <td className="py-2.5 px-3">{surf.thickness_m.toFixed(3)}</td>
-                      <td className="py-2.5 px-3">{surf.u_value_w_m2k.toFixed(2)}</td>
-                      <td className="py-2.5 px-3 font-mono">{surf.mean_exterior_temp_c.toFixed(2)}°C</td>
-                      <td className="py-2.5 px-3 font-mono">{surf.mean_interior_temp_c.toFixed(2)}°C</td>
-                      <td className="py-2.5 px-3 font-mono">{surf.heat_flux_w_m2.toFixed(2)}</td>
-                      <td className="py-2.5 px-3 font-mono">{surf.heat_transfer_w.toFixed(1)}</td>
-                      <td className="py-2.5 pl-3 font-bold text-earth">{surf.heat_loss_percent.toFixed(1)}%</td>
+            <div className="space-y-5">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-[#E2DFD2] text-gray-500 uppercase text-[10px]">
+                      <th className="py-2.5 pr-4">Surface</th>
+                      <th className="py-2.5 px-3">Area (m²)</th>
+                      <th className="py-2.5 px-3">Thickness (m)</th>
+                      <th className="py-2.5 px-3">U-Value (W/m²K)</th>
+                      <th className="py-2.5 px-3">Ext Temp (°C)</th>
+                      <th className="py-2.5 px-3">Int Temp (°C)</th>
+                      <th className="py-2.5 px-3">Flux (W/m²)</th>
+                      <th className="py-2.5 px-3">Transfer (W)</th>
+                      <th className="py-2.5 px-3">Direction</th>
+                      <th className="py-2.5 pl-3">Transfer Share</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-[#F0EFE6]">
+                    {thermalResult.surface_performance.map(surf => {
+                      const isInward = surf.heat_transfer_direction === 'inward_gain' || surf.heat_transfer_w < 0;
+                      return (
+                        <tr key={surf.surface_id} className="hover:bg-[#FAF8F2]">
+                          <td className="py-2.5 pr-4 font-bold text-forest">{surf.name}</td>
+                          <td className="py-2.5 px-3">{surf.area_m2.toFixed(1)}</td>
+                          <td className="py-2.5 px-3">{surf.thickness_m.toFixed(3)}</td>
+                          <td className="py-2.5 px-3" title="Post-processed 1D steady-state reference U-value">{surf.u_value_w_m2k.toFixed(2)}</td>
+                          <td className="py-2.5 px-3 font-mono">{surf.mean_exterior_temp_c.toFixed(2)}°C</td>
+                          <td className="py-2.5 px-3 font-mono">{surf.mean_interior_temp_c.toFixed(2)}°C</td>
+                          <td className="py-2.5 px-3 font-mono">{surf.heat_flux_w_m2.toFixed(2)}</td>
+                          <td className="py-2.5 px-3 font-mono">{surf.heat_transfer_w.toFixed(1)}</td>
+                          <td className="py-2.5 px-3">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                isInward
+                                  ? 'bg-orange-50 border border-orange-200 text-orange-800'
+                                  : 'bg-sky-50 border border-sky-200 text-sky-800'
+                              }`}
+                            >
+                              {isInward ? '← Inward Gain' : 'Outward Loss →'}
+                            </span>
+                          </td>
+                          <td className="py-2.5 pl-3 font-bold text-earth">{surf.heat_loss_percent.toFixed(1)}%</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Heat Flux & Directional Heat-Flow Visualization from Elmer FluxSolver */}
+              <div className="rounded-2xl bg-[#FAF8F2] border border-[#E8E6DB] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-bold text-forest uppercase tracking-wider">
+                      Directional Heat Flux &amp; Facade Heat Exchange (Elmer FluxSolver VTU)
+                    </h3>
+                    <p className="text-[11px] text-gray-500">
+                      Directly integrated from solved 3D flux vectors q = −k∇T across each boundary element (single-zone air cavity).
+                    </p>
+                  </div>
+                  <div className="flex items-center space-x-3 text-[10px] font-bold">
+                    <span className="text-orange-700">● Negative (−): Inward Heat Gain</span>
+                    <span className="text-sky-700">● Positive (+): Outward Heat Loss</span>
+                  </div>
+                </div>
+
+                {(() => {
+                  const flowItems =
+                    thermalResult.directional_heat_flows && thermalResult.directional_heat_flows.length > 0
+                      ? thermalResult.directional_heat_flows
+                      : thermalResult.surface_performance.map(s => ({
+                          element_id: s.surface_id,
+                          label: s.name,
+                          area_m2: s.area_m2,
+                          mean_exterior_temp_c: s.mean_exterior_temp_c,
+                          heat_flux_w_m2: s.heat_flux_w_m2,
+                          heat_transfer_w: s.heat_transfer_w,
+                          heat_transfer_direction: s.heat_transfer_direction || (s.heat_transfer_w < 0 ? 'inward_gain' : 'outward_loss'),
+                        }));
+                  const maxAbsFlux = Math.max(1.0, ...flowItems.map(f => Math.abs(f.heat_flux_w_m2)));
+                  return (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                      {flowItems.map(item => {
+                        const isInward = item.heat_transfer_direction === 'inward_gain' || item.heat_flux_w_m2 < 0;
+                        const pctWidth = Math.min(100, Math.max(4, (Math.abs(item.heat_flux_w_m2) / maxAbsFlux) * 100));
+                        return (
+                          <div key={item.element_id} className="bg-white rounded-xl border border-[#E2DFD2] p-2.5 space-y-1.5">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="font-bold text-forest">{item.label}</span>
+                              <span className={`font-mono font-bold ${isInward ? 'text-orange-700' : 'text-sky-800'}`}>
+                                {item.heat_flux_w_m2 > 0 ? '+' : ''}
+                                {item.heat_flux_w_m2.toFixed(1)} W/m² ({item.heat_transfer_w > 0 ? '+' : ''}
+                                {item.heat_transfer_w.toFixed(0)} W)
+                              </span>
+                            </div>
+                            <div className="h-2 w-full rounded-full bg-[#F1EFE6] overflow-hidden">
+                              <div
+                                className={`h-full rounded-full ${isInward ? 'bg-orange-500' : 'bg-sky-600'}`}
+                                style={{ width: `${pctWidth}%` }}
+                              />
+                            </div>
+                            <div className="flex justify-between text-[10px] text-gray-500">
+                              <span>Ext Surface: {item.mean_exterior_temp_c.toFixed(1)}°C • {item.area_m2.toFixed(1)} m²</span>
+                              <span>{isInward ? 'Heat Entering' : 'Heat Leaving'}</span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
+              </div>
             </div>
           ) : (
             <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
@@ -522,6 +607,15 @@ export const ResultsPage: React.FC = () => {
           </ul>
         </div>
       )}
+
+      {/* Pages 2-4: sun orientation, ideal room placement, climate-responsive materials */}
+      <LayoutPlanPanel />
+
+      {/* Page 5: baseline vs modified Elmer verification & 5-page PDF dossier */}
+      <VerificationPanel />
+
+      {/* Phase 6: XGBoost screening + Elmer verification of the winning envelope (screening-only estimates) */}
+      <HybridOptimizerPanel />
     </div>
   );
 };

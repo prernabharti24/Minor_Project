@@ -1,9 +1,10 @@
 import math
 from dataclasses import dataclass
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from ..weather_service import validate_climate_for_simulation
 from .material_properties import ResolvedShelterMaterials
+from .solar_geometry import climate_day_of_year, solar_position
 
 
 @dataclass
@@ -23,6 +24,9 @@ class HourlyBoundarySeries:
     ground_temp_c: float
     internal_and_solar_heat_source_w_kg: List[float]
     window_infil_h_eff_w_m2k: List[float]
+    # Window-transmitted passive solar heat (W) that was actually injected
+    # into the indoor air body force for each boundary-condition time step.
+    solar_gain_w: List[float]
 
 
 def compute_external_convection_coeff(wind_speed_m_s: float, base_h_out: float = 22.0) -> float:
@@ -42,24 +46,33 @@ def _directional_wall_solar(
     wall_azimuth_deg: float,
     latitude_deg: float,
     hour: int,
+    longitude_deg: float = 77.2,
+    day_of_year: Optional[int] = None,
+    tz_offset_hours: float = 5.5,
 ) -> float:
     """
-    Approximates incident solar irradiance on a vertical wall facing `wall_azimuth_deg`
-    (0=North, 90=East, 180=South, 270=West) from horizontal Global Irradiance I_global.
+    Estimates incident solar irradiance on a vertical wall facing `wall_azimuth_deg`
+    (0=North, 90=East, 180=South, 270=West) from horizontal Global Irradiance I_global,
+    using the NOAA solar position (altitude + azimuth) for the site and day.
     """
     if i_global <= 0:
         return 0.0
-    # Diffuse sky + ground-reflected component (~25% of GHI)
+    # Diffuse sky + ground-reflected component (~22% of GHI)
     diffuse = 0.22 * i_global
-    # Sun azimuth travels roughly East (90° at 6h) -> South (180° at 12h) -> West (270° at 18h)
-    # in Northern Hemisphere (or North=0° in Southern Hemisphere)
-    if latitude_deg >= 0:
-        sun_az = 90.0 + ((hour - 6.0) / 12.0) * 180.0
-    else:
-        sun_az = (90.0 - ((hour - 6.0) / 12.0) * 180.0) % 360.0
+    if day_of_year is None:
+        from datetime import date
 
-    angle_diff_rad = math.radians(wall_azimuth_deg - sun_az)
-    beam_factor = max(0.0, math.cos(angle_diff_rad)) * 0.68
+        day_of_year = int(date.today().timetuple().tm_yday)
+    pos = solar_position(latitude_deg, longitude_deg, int(day_of_year), float(hour), tz_offset_hours)
+    alt_deg = float(pos["altitude_deg"])
+    if alt_deg <= 0.0:
+        return diffuse * 0.5
+    alt_rad = math.radians(alt_deg)
+    az_rad = math.radians(float(pos["azimuth_deg"]))
+    wall_rad = math.radians(wall_azimuth_deg)
+    # cos(angle of incidence) on a vertical surface = cos(alt) * cos(az_sun - az_wall)
+    cos_inc = math.cos(alt_rad) * math.cos(az_rad - wall_rad)
+    beam_factor = max(0.0, cos_inc) * 0.68
     return diffuse + i_global * beam_factor
 
 
@@ -86,6 +99,9 @@ def build_boundary_conditions(
     wdir_24 = [float(v) if v is not None else 240.0 for v in wdir_raw[:24]]
     t_ground = float(climate.get("ground_temp", sum(t_out_24) / 24.0))
     lat = float(climate.get("latitude", 28.6))
+    lon = float(climate.get("longitude", 77.2))
+    tz = float(climate.get("timezone_offset_hours", 5.5))
+    doy = climate_day_of_year(climate)
 
     adv = design.advanced_settings
     h_out_base = float(adv.external_convection_coeff)
@@ -127,6 +143,7 @@ def build_boundary_conditions(
     t_sol_east: List[float] = []
     heat_src_w_kg: List[float] = []
     h_win_series: List[float] = []
+    solar_gain_series: List[float] = []
 
     for step in range(duration_hours + 1):
         h = step % 24
@@ -139,13 +156,13 @@ def build_boundary_conditions(
         # Sol-Air temperature: T_sol = T_out + (alpha * I / h_out) - (eps * delta_R / h_out)
         # Horizontal roof longwave sky radiation ~ 63 W/m2; vertical walls ~ 32 W/m2 (ASHRAE)
         t_sr = t_amb + (alpha_roof * i_glo / h_out) - (eps_roof * 63.0 / h_out)
-        t_sn = t_amb + (alpha_wall * _directional_wall_solar(i_glo, back_az, lat, h) / h_out) - (eps_wall * 32.0 / h_out)
-        t_ss = t_amb + (alpha_wall * _directional_wall_solar(i_glo, front_az, lat, h) / h_out) - (eps_wall * 32.0 / h_out)
-        t_sw = t_amb + (alpha_wall * _directional_wall_solar(i_glo, left_az, lat, h) / h_out) - (eps_wall * 32.0 / h_out)
-        t_se = t_amb + (alpha_wall * _directional_wall_solar(i_glo, right_az, lat, h) / h_out) - (eps_wall * 32.0 / h_out)
+        t_sn = t_amb + (alpha_wall * _directional_wall_solar(i_glo, back_az, lat, h, lon, doy, tz) / h_out) - (eps_wall * 32.0 / h_out)
+        t_ss = t_amb + (alpha_wall * _directional_wall_solar(i_glo, front_az, lat, h, lon, doy, tz) / h_out) - (eps_wall * 32.0 / h_out)
+        t_sw = t_amb + (alpha_wall * _directional_wall_solar(i_glo, left_az, lat, h, lon, doy, tz) / h_out) - (eps_wall * 32.0 / h_out)
+        t_se = t_amb + (alpha_wall * _directional_wall_solar(i_glo, right_az, lat, h, lon, doy, tz) / h_out) - (eps_wall * 32.0 / h_out)
 
         # Transmitted solar gain through windows on front facade
-        i_front = _directional_wall_solar(i_glo, front_az, lat, h)
+        i_front = _directional_wall_solar(i_glo, front_az, lat, h, lon, doy, tz)
         q_solar_win = actual_win_area * resolved_mats.glazing_shgc * i_front
         q_total_w = q_internal + q_solar_win
 
@@ -162,6 +179,7 @@ def build_boundary_conditions(
         t_sol_east.append(round(t_se, 2))
         heat_src_w_kg.append(round(q_total_w / air_mass_kg, 4))
         h_win_series.append(round(h_win_patch, 4))
+        solar_gain_series.append(round(q_solar_win, 2))
 
     return HourlyBoundarySeries(
         times_sec=times_sec,
@@ -179,4 +197,5 @@ def build_boundary_conditions(
         ground_temp_c=round(t_ground, 2),
         internal_and_solar_heat_source_w_kg=heat_src_w_kg,
         window_infil_h_eff_w_m2k=h_win_series,
+        solar_gain_w=solar_gain_series,
     )

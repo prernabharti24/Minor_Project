@@ -1,0 +1,43 @@
+# Dependencies & virtual environments
+node_modules/
+frontend/node_modules/
+venv/
+.venv/
+env/
+Scripts/
+
+# Build & cache artifacts
+dist/
+frontend/dist/
+build/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+**/.pytest_cache/
+
+# Environment & secrets (injected at runtime via docker-compose / env_file)
+.env
+**/.env
+.env.local
+.env.*.local
+
+# Version control & IDE
+.git/
+.gitignore
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
+
+# Large archives & documentation dumps
+*.zip
+AASHRAY_FULL_PROJECT_CODE.md
+
+# Persistent runtime data (mounted as Docker volumes at runtime)
+backend/thermal_simulation/simulations/*
+backend/uploads/*
+backend/reports/*
+backend/data_backup/

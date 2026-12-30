@@ -21,7 +21,7 @@ export const DashboardPage: React.FC = () => {
     currentDesign,
     updateDesign,
     setActivePage,
-    setIsOnboardingOpen,
+    startDesign,
     setIsComparisonOpen,
     setIsReportOpen,
     hasSimulated,
@@ -85,7 +85,7 @@ export const DashboardPage: React.FC = () => {
           {/* Quick Action Buttons */}
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
             <button
-              onClick={() => setIsOnboardingOpen(true)}
+              onClick={startDesign}
               className="flex items-center space-x-2 px-4 py-2.5 rounded-xl bg-forest hover:bg-teal-dark text-white font-semibold text-xs shadow-md hover:shadow-lg transition-all active:scale-95 cursor-pointer"
             >
               <Sparkles className="w-3.5 h-3.5 text-solar" />
@@ -117,7 +117,7 @@ export const DashboardPage: React.FC = () => {
         <div className="mt-6 pt-6 border-t border-[#F0EFE6] grid grid-cols-1 sm:grid-cols-3 gap-3">
           
           <button
-            onClick={() => setActivePage('design')}
+            onClick={startDesign}
             className="flex items-center space-x-3 p-3 rounded-2xl bg-mint/60 hover:bg-mint border border-[#C8E6C9] text-left transition-all group cursor-pointer"
           >
             <span className="w-7 h-7 rounded-xl bg-forest text-white flex items-center justify-center font-bold text-xs shrink-0 group-hover:scale-105 transition-transform">
@@ -221,7 +221,7 @@ export const DashboardPage: React.FC = () => {
             </button>
 
             <button
-              onClick={() => setActivePage('design')}
+              onClick={startDesign}
               className="flex items-center space-x-1.5 px-4 py-2.5 rounded-xl bg-[#FAF9F5] hover:bg-white text-forest border border-[#D5D3C5] font-bold text-xs shadow-2xs transition-all cursor-pointer"
             >
               <span>Edit Assembly</span>
@@ -280,7 +280,7 @@ export const DashboardPage: React.FC = () => {
         
         {/* KPI 1: Geometry */}
         <div 
-          onClick={() => setActivePage('design')}
+          onClick={startDesign}
           className="bg-white rounded-3xl p-5 border border-[#E2DFD2] shadow-2xs hover:shadow-md hover:border-forest/40 transition-all cursor-pointer group flex flex-col justify-between"
         >
           <div>
@@ -307,7 +307,7 @@ export const DashboardPage: React.FC = () => {
 
         {/* KPI 2: Solar Orientation */}
         <div 
-          onClick={() => setActivePage('design')}
+          onClick={startDesign}
           className="bg-white rounded-3xl p-5 border border-[#E2DFD2] shadow-2xs hover:shadow-md hover:border-forest/40 transition-all cursor-pointer group flex flex-col justify-between"
         >
           <div>
@@ -377,11 +377,24 @@ export const DashboardPage: React.FC = () => {
               <>
                 <div className="text-xl font-bold text-forest font-mono">
                   {simulationResult.min_indoor_temp.toFixed(1)}°C
-                  <span className="text-xs font-sans text-gray-500 ml-1">2 AM Min</span>
+                  <span className="text-xs font-sans text-gray-500 ml-1">
+                    Min Indoor{simulationResult.hourly_data?.length
+                      ? ` @ ${simulationResult.hourly_data.reduce((b, p) => (p.indoor_temp < b.indoor_temp ? p : b), simulationResult.hourly_data[0]).time_label}`
+                      : ''}
+                  </span>
                 </div>
-                <p className="text-xs text-emerald-600 font-semibold mt-1">
-                  2 AM Outdoor: {simulationResult.outdoor_temp_at_2am.toFixed(1)}°C (+{(simulationResult.min_indoor_temp - simulationResult.outdoor_temp_at_2am).toFixed(1)}°C buffer)
-                </p>
+                {(() => {
+                  const pts = simulationResult.hourly_data || [];
+                  const coldest = pts.length
+                    ? pts.reduce((b, p) => (p.indoor_temp < b.indoor_temp ? p : b), pts[0])
+                    : null;
+                  return coldest ? (
+                    <p className="text-xs text-emerald-600 font-semibold mt-1">
+                      Outdoor @ {coldest.time_label}: {coldest.outdoor_temp.toFixed(1)}°C (+
+                      {(simulationResult.min_indoor_temp - coldest.outdoor_temp).toFixed(1)}°C buffer)
+                    </p>
+                  ) : null;
+                })()}
               </>
             ) : (
               <>
@@ -415,19 +428,19 @@ export const DashboardPage: React.FC = () => {
               Module 1
             </span>
             <h3 className="text-lg font-bold text-forest font-sans">
-              3D Design Studio
+              Shelter Design Wizard
             </h3>
             <p className="text-xs text-gray-600 mt-2 leading-relaxed">
-              Configure shelter dimensions, cardinal solar orientation, earth wall thickness, roof overhangs, and window assemblies.
+              Upload a floor plan to detect dimensions automatically, then set orientation, local materials and window assemblies.
             </p>
           </div>
           
           <div className="mt-6 pt-4 border-t border-[#F5F4EE]">
             <button
-              onClick={() => setActivePage('design')}
+              onClick={startDesign}
               className="w-full flex items-center justify-center space-x-2 py-2.5 px-4 rounded-xl bg-forest hover:bg-teal-dark text-white font-semibold text-xs shadow-sm transition-all cursor-pointer active:scale-95"
             >
-              <span>Open 3D Studio</span>
+              <span>Open Design Wizard</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </div>

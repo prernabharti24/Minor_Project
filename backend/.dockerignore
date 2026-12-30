@@ -1,0 +1,23 @@
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.env
+.env.*
+venv/
+.venv/
+*.log
+thermal_simulation/simulations/*
+uploads/*
+reports/*
+data_backup/
+# Local-only heavy AI weights / training artefacts (never used by the core Docker runtime;
+# Compose bind-mounts ./backend into /app/backend so host-side AI weights stay available).
+models/llama.cpp/
+models/qwen2.5-vl-3b/
+models/*.zip
+training/runs/
+training/datasets/
+training/outputs/
+tests/

@@ -336,17 +336,19 @@ def test_elmer_end_to_end_ladakh_bhopal_dras(location_id, climate_fn, expected_c
         )
 
     try:
-        # 1. Timestep & outdoor series alignment
+        # 1. Reporting-window semantics: 3 spin-up days then hourly 00:00..23:00
         assert len(res.hourly_data) == 24
+        assert res.reporting_window["spin_up_days"] == 3
+        assert res.reporting_window["total_simulated_hours"] == 96
+        assert res.reporting_window["report_start_label"] == "00:00"
+        assert res.reporting_window["report_end_label"] == "23:00"
         for idx, pt in enumerate(res.hourly_data):
-            expected_t_sec = (idx + 1) * 3600.0
-            assert pt.time_sec == pytest.approx(expected_t_sec)
-            expected_h = idx + 1
-            assert pt.hour == expected_h
-            assert pt.time_label == f"{expected_h:02d}:00"
-            assert pt.outdoor_temp_c == pytest.approx(climate["hourly_outdoor_temp"][expected_h % 24], abs=0.05)
+            assert pt.time_sec == pytest.approx((72 + idx) * 3600.0)
+            assert pt.hour == idx
+            assert pt.time_label == f"{idx:02d}:00"
+            assert pt.outdoor_temp_c == pytest.approx(climate["hourly_outdoor_temp"][idx], abs=0.05)
 
-        # 2. Coldest-hour marker matches actual minimum outdoor temp
+        # 2. Coldest-hour marker matches actual minimum outdoor temp in reporting window
         coldest_idx, coldest_lbl, coldest_t = find_coldest_point(res.hourly_data)
         assert coldest_lbl == expected_coldest_label
         assert coldest_t == pytest.approx(min(climate["hourly_outdoor_temp"]), abs=0.05)
@@ -362,16 +364,33 @@ def test_elmer_end_to_end_ladakh_bhopal_dras(location_id, climate_fn, expected_c
         expected_mean = sum(p.indoor_temp_c for p in res.hourly_data) / len(res.hourly_data)
         assert res.mean_indoor_temp_c == pytest.approx(round(expected_mean, 2), abs=0.01)
 
-        # 4. Mesh nodal extrema have explicit timestep metadata and are distinct from indoor probe
+        # 4. Critical points are data-driven (coldest indoor hour is not hard-coded to 02:00)
+        coldest_in = min(res.hourly_data, key=lambda p: p.indoor_temp_c)
+        warmest_in = max(res.hourly_data, key=lambda p: p.indoor_temp_c)
+        assert res.critical_points["coldest_indoor"]["time_label"] == coldest_in.time_label
+        assert res.critical_points["coldest_indoor"]["value_c"] == pytest.approx(coldest_in.indoor_temp_c, abs=0.01)
+        assert res.critical_points["warmest_indoor"]["time_label"] == warmest_in.time_label
+        assert res.indoor_temp_at_2am_c == pytest.approx(
+            next(p.indoor_temp_c for p in res.hourly_data if p.is_2am), abs=0.01
+        )
+
+        # 4b. Reported solar gain equals the BC power injected for the window report
+        expected_solar_kwh = sum(p.solar_gain_w for p in res.hourly_data) / 1000.0
+        assert res.total_solar_gain_kwh == pytest.approx(round(expected_solar_kwh, 2), abs=0.05)
+        assert res.solar_metadata["sunrise_hour"] > 0.0
+        assert res.solar_metadata["sunset_hour"] > res.solar_metadata["sunrise_hour"]
+        assert res.solar_metadata["daylight_hours"] < 24.0
+
+        # 5. Mesh nodal extrema have explicit timestep metadata and are distinct from indoor probe
         n_range = res.nodal_temperature_range_c
         assert n_range["timestep_index"] == 24
-        assert n_range["time_label"] == "24:00"
-        assert n_range["time_sec"] == pytest.approx(86400.0)
+        assert n_range["time_label"] == "23:00"
+        assert n_range["time_sec"] == pytest.approx(95 * 3600.0)
         assert n_range["vtu_file"] == res.solver_metadata.vtu_files[-1]
         assert n_range["min_c"] <= n_range["mean_c"] <= n_range["max_c"]
-        assert res.timestep_metadata["nodal_snapshot_time_label"] == "24:00"
+        assert res.timestep_metadata["nodal_snapshot_time_label"] == "23:00"
 
-        # 5. Surface heat-transfer breakdown consistency: Q = q_avg * A and shares sum to 100%
+        # 6. Surface heat-transfer breakdown consistency: Q = q_avg * A and shares sum to 100%
         assert len(res.surface_performance) == 4
         for surf in res.surface_performance:
             assert surf.flux_method == "surface_integrated_area_average"
@@ -420,6 +439,7 @@ def test_sub_hourly_timestep_alignment():
                 simulation_type="transient",
                 time_step_sec=1800,
                 duration_hours=4,
+                spin_up_days=0,
                 initial_temp_c=14.0,
                 climate_override=climate,
             )

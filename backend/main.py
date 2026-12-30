@@ -4,10 +4,14 @@ os.environ.setdefault("DISABLE_SQLALCHEMY_CEXT", "1")
 
 from fastapi import FastAPI, HTTPException, Response, Depends, status, File, UploadFile, Form, Security, BackgroundTasks
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
 from typing import Dict, Any, List, Optional
+from datetime import datetime, timezone
+import json
+import pymysql
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 
@@ -35,6 +39,10 @@ from .models import (
     CustomMaterialCreateRequest,
     MaterialPropertyVerifyRequest,
     WeatherFetchRequest,
+    RoomReviewRequest,
+    LayoutPlanRequest,
+    AnalysisRequest,
+    HybridOptimizationRequest,
 )
 from .thermal_simulation.elmer_config import detect_elmer_installation, ElmerConfigurationError
 from .thermal_simulation.elmer_service import ElmerExecutionError
@@ -60,6 +68,15 @@ from .weather_service import (
 )
 from .chart_service import generate_temperature_chart
 from .floorplan_service import analyze_floorplan_image
+from .floorplan_ai import floorplan_ai_status
+from .layout_service import normalise_reviewed_rooms
+from .analysis_service import FullAnalysisService
+from .report_pdf import REPORT_PAGE_COUNT, build_five_page_report_pdf
+from .optimization_service import HybridOptimizationService
+from .surrogate_service import (
+    SurrogateUnavailableError,
+    SurrogatePredictionError,
+)
 
 app = FastAPI(
     title="AASHRAY API — Mitti Se Mausam Tak",
@@ -67,10 +84,12 @@ app = FastAPI(
     version="2.0.0"
 )
 
-# Enable CORS for frontend Vite development
+# Enable CORS for frontend Vite development (supports comma-separated CORS_ORIGINS env var)
+_raw_cors = os.getenv("CORS_ORIGINS", "*").strip()
+_cors_origins = ["*"] if _raw_cors == "*" or not _raw_cors else [o.strip() for o in _raw_cors.split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -94,7 +113,13 @@ def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired session token."
         )
-    user = crud.get_user_by_id(db, data["uid"])
+    try:
+        user = crud.get_user_by_id(db, data["uid"])
+    except (SQLAlchemyError, pymysql.MySQLError) as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"error_code": "DATABASE_ERROR", "message": f"MySQL database error: {str(e)}"},
+        )
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -112,7 +137,13 @@ def get_optional_current_user(
     data = verify_session_token(token)
     if not data or "uid" not in data:
         return None
-    return crud.get_user_by_id(db, data["uid"])
+    try:
+        return crud.get_user_by_id(db, data["uid"])
+    except (SQLAlchemyError, pymysql.MySQLError) as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"error_code": "DATABASE_ERROR", "message": f"MySQL database error: {str(e)}"},
+        )
 
 thermal_service = ThermalSimulationService()
 
@@ -867,6 +898,11 @@ async def run_thermal_simulation(
             status_code=500,
             detail={"error_code": "ELMER_EXECUTION_FAILED", "message": str(e)},
         )
+    except (SQLAlchemyError, pymysql.MySQLError) as e:
+        raise HTTPException(
+            status_code=503,
+            detail={"error_code": "DATABASE_ERROR", "message": f"MySQL database error: {str(e)}"},
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -926,7 +962,7 @@ def download_thermal_simulation_artifact(
     """Downloads real Elmer FEM artifacts: vtu | scalars | sif | log | json."""
     if "/" in simulation_id or "\\" in simulation_id or ".." in simulation_id:
         raise HTTPException(status_code=400, detail="Invalid simulation_id")
-    sim_dir = os.path.join(SIMULATIONS_ROOT, simulation_id)
+    sim_dir = os.path.join(thermal_service.simulations_root, simulation_id)
     if not os.path.isdir(sim_dir):
         rec = crud.get_thermal_simulation_by_id(db, simulation_id)
         if not rec or not rec.result_location:
@@ -1069,6 +1105,13 @@ async def get_recommendation(
         )
     except ElmerConfigurationError as e:
         raise HTTPException(status_code=503, detail={"error_code": "ELMER_NOT_CONFIGURED", "message": str(e)})
+    except ElmerExecutionError as e:
+        raise HTTPException(status_code=500, detail={"error_code": "ELMER_EXECUTION_FAILED", "message": str(e)})
+    except (SQLAlchemyError, pymysql.MySQLError) as e:
+        raise HTTPException(
+            status_code=503,
+            detail={"error_code": "DATABASE_ERROR", "message": f"MySQL database error: {str(e)}"},
+        )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Recommendation error: {str(e)}")
 
@@ -1112,6 +1155,13 @@ async def generate_report(
         )
     except ElmerConfigurationError as e:
         raise HTTPException(status_code=503, detail={"error_code": "ELMER_NOT_CONFIGURED", "message": str(e)})
+    except ElmerExecutionError as e:
+        raise HTTPException(status_code=500, detail={"error_code": "ELMER_EXECUTION_FAILED", "message": str(e)})
+    except (SQLAlchemyError, pymysql.MySQLError) as e:
+        raise HTTPException(
+            status_code=503,
+            detail={"error_code": "DATABASE_ERROR", "message": f"MySQL database error: {str(e)}"},
+        )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Report generation error: {str(e)}")
 
@@ -1563,19 +1613,51 @@ async def analyze_floorplan(
     file: UploadFile = File(...),
     reference_length_m: Optional[float] = Form(None),
     reference_pixel_span: Optional[float] = Form(None),
+    reference_side: Optional[str] = Form(None),
     scale_ratio: Optional[str] = Form(None),
     ceiling_height_m: Optional[float] = Form(2.8),
     shelter_id: Optional[str] = Form(None),
+    enable_ai: bool = Form(True),
+    ai_mode: Optional[str] = Form(None),
     db: Session = Depends(get_db),
     user = Depends(get_optional_current_user)
 ):
     """
     Accepts PNG, JPG, JPEG, or PDF floor plans.
-    Uses OpenCV and deterministic Computer Vision (no AI/ML models).
-    Extracts structural walls, architectural envelope, and pixel dimensions.
-    Calibrates to real-world meters proportionally upon user reference or scale.
+
+    Two complementary layers run on every upload:
+
+    1. Deterministic OpenCV engine: structural walls, architectural envelope,
+       dimension calibration, room segmentation (authoritative for dimensions).
+    2. Optional AI layer (``enable_ai=True``, the default): **YOLO26** object
+       detection (fine-tuned ``backend/models/floorplan_yolo26.pt`` when present,
+       otherwise generic YOLO26n flagged ``domain_trained=False``) and
+       **Qwen2.5-VL** building understanding (building type, rooms with roles,
+       entrances, windows, features, orientation notes, uncertainties).
+
+    ``ai_mode``: ``auto`` (default) | ``off`` | ``cv`` (skip Qwen) | ``qwen``.
+    Missing AI packages/models degrade cleanly to the other layer / CV fallback,
+    so the upload never fails because of the AI stack.
+
+    Calibration priority:
+      1. explicit user reference - ``reference_length_m`` plus ``reference_side``
+         (``frontage`` = horizontal left-right span, ``depth`` = vertical
+         top-bottom span, or ``longer``/``shorter``; defaults to ``longer`` when
+         ``reference_pixel_span`` is supplied, else ``frontage``); value must be
+         in the 1.5-30 m range or the request is rejected with 400;
+      2. architectural drawing scale (``scale_ratio``) - only for PDFs or raster
+         images with embedded print DPI (>= 150 DPI);
+      3. overall dimension labels printed on the plan (OCR), validated against
+         the envelope proportions; conflicting labels are not used;
+      4. labelled ``auto_estimate`` fallback: 16 m2 footprint prior preserving the
+         drawing aspect ratio, ``confidence=0.35`` and ``needs_review=true``.
+         It is clearly reported as an estimate that can be replaced by a manual
+         reference override; out-of-range overrides are rejected, never clamped.
+
+    ``length_m`` is the horizontal (x / frontage) side, ``width_m`` the vertical
+    (y / depth) side, matching the layout coordinate system.
     Associates with the given shelter_id (must be owned by authenticated user).
-    Persists analysis record into MySQL.
+    Persists analysis (including compact AI summary) into MySQL.
     """
     allowed_extensions = ('.png', '.jpg', '.jpeg', '.pdf')
     filename = file.filename or "floorplan.png"
@@ -1584,6 +1666,12 @@ async def analyze_floorplan(
             status_code=400,
             detail="Unsupported file format. Please upload PNG, JPG, JPEG, or PDF floor plans."
         )
+
+    mode = (ai_mode or "auto").strip().lower()
+    if mode not in {"auto", "off", "cv", "qwen"}:
+        raise HTTPException(status_code=400, detail="ai_mode must be one of: auto, off, cv, qwen")
+    if not enable_ai:
+        mode = "off"
 
     # Validate shelter ownership if shelter_id provided
     if shelter_id:
@@ -1605,7 +1693,10 @@ async def analyze_floorplan(
             filename=filename,
             reference_length_m=reference_length_m,
             reference_pixel_span=reference_pixel_span,
-            scale_ratio=scale_ratio
+            scale_ratio=scale_ratio,
+            include_ai=(mode != "off"),
+            ai_mode=mode,
+            reference_side=reference_side,
         )
 
         # Persist floor plan analysis to MySQL database
@@ -1619,9 +1710,13 @@ async def analyze_floorplan(
             "calibrated_length_m": analysis.get("length_m"),
             "calibrated_width_m": analysis.get("width_m"),
             "ceiling_height_m": ceiling_height_m or 2.8,
-            "detection_status": "calibrated" if analysis.get("has_dimensions") else "uncalibrated",
+            "detection_status": (
+                "auto_estimate" if analysis.get("dimension_source") == "auto_estimate"
+                else ("calibrated" if analysis.get("has_dimensions") else "uncalibrated")
+            ),
             "scale_ratio": scale_ratio,
-            "reference_measurement_m": reference_length_m
+            "reference_measurement_m": reference_length_m,
+            "layout_json": json.dumps(analysis.get("layout") or {}, ensure_ascii=False) if analysis.get("layout") else None,
         })
         analysis["floorplan_id"] = fp_record.id
         analysis["shelter_id"] = shelter_id
@@ -1633,6 +1728,32 @@ async def analyze_floorplan(
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Floor plan processing error: {str(e)}")
+
+@app.get("/api/floorplan/ai/status")
+def get_floorplan_ai_status():
+    """Availability/config of the YOLO26 + Qwen2.5-VL floor plan AI layer.
+
+    Always returns 200.  ``ready`` is true when at least one model can run;
+    individual sections explain setup steps when a model is not available yet.
+    """
+    try:
+        status = floorplan_ai_status()
+    except Exception as exc:  # pragma: no cover - defensive
+        return {"ready": False, "yolo26": {"available": False, "error": str(exc)},
+                "qwen_vl": {"available": False, "error": str(exc)}}
+    status["ready"] = bool(
+        (status.get("yolo26") or {}).get("available")
+        or (status.get("qwen_vl") or {}).get("available")
+    )
+    status["setup_hint"] = (
+        "YOLO26: pip install -r backend/requirements-ai.txt (with the PyTorch CPU wheel); add a "
+        "floor-plan checkpoint at backend/models/floorplan_yolo26.pt for architectural classes. "
+        "Qwen2.5-VL on CPU: run backend/scripts/setup_qwen_gguf.ps1 (local llama.cpp GGUF backend), "
+        "or use the transformers model with AASHRAY_QWEN_VL_AUTO_DOWNLOAD=1, or point "
+        "AASHRAY_QWEN_VL_BASE_URL at an OpenAI-compatible Qwen2.5-VL server."
+    )
+    return status
+
 
 @app.get("/api/shelters/{shelter_id}/floorplans")
 def get_shelter_floorplans(
@@ -1807,6 +1928,12 @@ def get_floorplan(
             if shelter and shelter.user_id:
                 if not user or user.id != shelter.user_id:
                     raise HTTPException(status_code=403, detail="Access denied: You do not own the shelter for this floor plan.")
+        fp_layout = {}
+        if getattr(fp, "layout_json", None):
+            try:
+                fp_layout = json.loads(fp.layout_json) or {}
+            except Exception:
+                fp_layout = {}
         return {
             "id": fp.id,
             "shelter_id": fp.shelter_id,
@@ -1820,10 +1947,260 @@ def get_floorplan(
             "user_corrected_width_m": fp.user_corrected_width_m,
             "user_corrected_height_m": fp.user_corrected_height_m,
             "detection_status": fp.detection_status,
+            "layout": fp_layout or None,
+            "rooms": fp_layout.get("rooms") or [],
+            "ai": fp_layout.get("ai"),
+            "understanding": (fp_layout.get("ai") or {}).get("understanding") if isinstance(fp_layout.get("ai"), dict) else None,
             "created_at": str(fp.created_at)
         }
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Database error retrieving floorplan: {str(e)}")
+
+
+# ==========================================
+# LAYOUT REVIEW, SUN/MATERIAL STRATEGY, FULL ANALYSIS & 5-PAGE PDF (Phases 2-5)
+# ==========================================
+
+analysis_service = FullAnalysisService()
+optimization_service = HybridOptimizationService()
+
+
+def _load_rooms_for_request(db: Session, rooms: Optional[List[Dict[str, Any]]], floorplan_id: Optional[str],
+                            length_m: float, width_m: float) -> Optional[List[Dict[str, Any]]]:
+    """Returns reviewed metric rooms: explicit rooms win, else saved floorplan layout."""
+    source = rooms
+    if source is None and floorplan_id:
+        fp = crud.get_floorplan_by_id(db, floorplan_id)
+        if fp and getattr(fp, "layout_json", None):
+            try:
+                layout = json.loads(fp.layout_json) or {}
+                source = layout.get("rooms")
+            except Exception:
+                source = None
+    if source is None:
+        return None
+    return normalise_reviewed_rooms(source, length_m, width_m)
+
+
+@app.post("/api/floorplan/{floorplan_id}/rooms")
+def save_floorplan_rooms(
+    floorplan_id: str,
+    req: RoomReviewRequest,
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user),
+):
+    """Persist the architect-reviewed room layout for a floor plan (Phase 1 review gate)."""
+    try:
+        fp = crud.get_floorplan_by_id(db, floorplan_id)
+        if not fp:
+            raise HTTPException(status_code=404, detail="Floor plan record not found")
+        if fp.shelter_id:
+            shelter = db.query(ShelterModel).filter(ShelterModel.id == fp.shelter_id).first()
+            if shelter and shelter.user_id:
+                if not user or user.id != shelter.user_id:
+                    raise HTTPException(status_code=403, detail="Access denied: You do not own this floor plan.")
+        # Never fabricate default dimensions: rooms can only be stored in metres
+        # once the plan is calibrated (explicit request dims or stored calibration).
+        L = req.length_m or fp.user_corrected_length_m or fp.calibrated_length_m
+        W = req.width_m or fp.user_corrected_width_m or fp.calibrated_width_m
+        if not L or not W or float(L) <= 0 or float(W) <= 0:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "The floor plan is not calibrated yet. Enter a known reference side length "
+                    "(or use printed dimensions / drawing scale) before saving reviewed rooms."
+                ),
+            )
+        L, W = float(L), float(W)
+        metric_rooms = normalise_reviewed_rooms(req.rooms, L, W)
+        for r in metric_rooms:
+            r["source"] = "reviewed"
+            r["role_auto_assigned"] = False
+        existing_layout = {}
+        if getattr(fp, "layout_json", None):
+            try:
+                existing_layout = json.loads(fp.layout_json) or {}
+            except Exception:
+                existing_layout = {}
+        existing_layout.update({
+            "rooms": metric_rooms,
+            "room_count": len(metric_rooms),
+            "review_required": False,
+            "reviewed_at": datetime.now(timezone.utc).isoformat(),
+            "length_m": L,
+            "width_m": W,
+        })
+        crud.update_floorplan(db, floorplan_id, {
+            "layout_json": json.dumps(existing_layout, ensure_ascii=False),
+            "detection_status": "reviewed",
+        })
+        return {"status": "saved", "floorplan_id": floorplan_id, "layout": existing_layout, "rooms": metric_rooms}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to save reviewed rooms: {str(e)}")
+
+
+@app.post("/api/layout/plan")
+async def build_layout_plan_endpoint(
+    req: LayoutPlanRequest,
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user),
+):
+    """Fast planning step (no Elmer run): sun study, ideal room placement and material strategy."""
+    try:
+        design = req.design
+        design.user_id = user.id if user else None
+        existing_clim = crud.get_climate_by_id(db, design.location_id)
+        validate_climate_for_simulation(existing_clim, design.location_id)
+        rooms = _load_rooms_for_request(db, req.rooms, req.floorplan_id, design.length_m, design.width_m)
+        plan = await run_in_threadpool(analysis_service.build_plan, design, None, None, rooms, db)
+        plan["design_id"] = design.id
+        plan["rooms_source"] = "reviewed_rooms" if rooms else "none"
+        return plan
+    except HTTPException:
+        raise
+    except WeatherUnavailableError as e:
+        raise HTTPException(status_code=422, detail={"error_code": "WEATHER_UNAVAILABLE", "message": str(e), "requires_epw_upload": True})
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Layout planning error: {str(e)}")
+
+
+@app.post("/api/analysis/run")
+async def run_full_analysis_endpoint(
+    req: AnalysisRequest,
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user),
+):
+    """Runs baseline + modified Elmer FEM simulations and returns the complete analysis bundle."""
+    try:
+        design = req.design
+        design.user_id = user.id if user else None
+        existing_clim = crud.get_climate_by_id(db, design.location_id)
+        validate_climate_for_simulation(existing_clim, design.location_id)
+        rooms = _load_rooms_for_request(db, req.rooms, req.floorplan_id, design.length_m, design.width_m)
+        crud.create_shelter(db, design)
+        bundle = await run_in_threadpool(analysis_service.run_full_analysis, design, rooms)
+        return bundle
+    except HTTPException:
+        raise
+    except WeatherUnavailableError as e:
+        raise HTTPException(status_code=422, detail={"error_code": "WEATHER_UNAVAILABLE", "message": str(e), "requires_epw_upload": True})
+    except MaterialDataUnavailableError as e:
+        raise HTTPException(status_code=422, detail={"error_code": "MATERIAL_UNAVAILABLE", "message": str(e), "missing_properties": e.missing_properties})
+    except ElmerConfigurationError as e:
+        raise HTTPException(status_code=503, detail={"error_code": "ELMER_NOT_CONFIGURED", "message": str(e)})
+    except ElmerExecutionError as e:
+        raise HTTPException(status_code=500, detail={"error_code": "ELMER_EXECUTION_FAILED", "message": str(e)})
+    except (SQLAlchemyError, pymysql.MySQLError) as e:
+        raise HTTPException(status_code=503, detail={"error_code": "DATABASE_ERROR", "message": f"MySQL database error: {str(e)}"})
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Analysis error: {str(e)}")
+
+
+@app.get("/api/analysis/optimize/status")
+def hybrid_optimization_status():
+    """Phase 6: availability + provenance of the screening-only XGBoost surrogate."""
+    return optimization_service.status()
+
+
+@app.post("/api/analysis/optimize")
+async def run_hybrid_optimization_endpoint(
+    req: HybridOptimizationRequest,
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user),
+):
+    """Phase 6: screen envelope candidates with XGBoost, then verify the winner in Elmer FEM.
+
+    Surrogate estimates in this response are screening-only and never enter the 6-page PDF report.
+    """
+    try:
+        design = req.design
+        design.user_id = user.id if user else None
+        existing_clim = crud.get_climate_by_id(db, design.location_id)
+        validate_climate_for_simulation(existing_clim, design.location_id)
+        rooms = _load_rooms_for_request(db, req.rooms, req.floorplan_id, design.length_m, design.width_m)
+        crud.create_shelter(db, design)
+        result = await run_in_threadpool(
+            optimization_service.optimize,
+            design,
+            rooms,
+            None,
+            None,
+            req.top_n,
+            req.verify,
+        )
+        return result
+    except HTTPException:
+        raise
+    except SurrogateUnavailableError as e:
+        raise HTTPException(status_code=503, detail={"error_code": "SURROGATE_UNAVAILABLE", "message": str(e)})
+    except SurrogatePredictionError as e:
+        raise HTTPException(status_code=500, detail={"error_code": "SURROGATE_PREDICTION_FAILED", "message": str(e)})
+    except WeatherUnavailableError as e:
+        raise HTTPException(status_code=422, detail={"error_code": "WEATHER_UNAVAILABLE", "message": str(e), "requires_epw_upload": True})
+    except MaterialDataUnavailableError as e:
+        raise HTTPException(status_code=422, detail={"error_code": "MATERIAL_UNAVAILABLE", "message": str(e), "missing_properties": e.missing_properties})
+    except ElmerConfigurationError as e:
+        raise HTTPException(status_code=503, detail={"error_code": "ELMER_NOT_CONFIGURED", "message": str(e)})
+    except ElmerExecutionError as e:
+        raise HTTPException(status_code=500, detail={"error_code": "ELMER_EXECUTION_FAILED", "message": str(e)})
+    except (SQLAlchemyError, pymysql.MySQLError) as e:
+        raise HTTPException(status_code=503, detail={"error_code": "DATABASE_ERROR", "message": f"MySQL database error: {str(e)}"})
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Hybrid optimization error: {str(e)}")
+
+
+@app.post("/api/analysis/report.pdf")
+async def download_five_page_pdf(
+    req: AnalysisRequest,
+    db: Session = Depends(get_db),
+    user = Depends(get_optional_current_user),
+):
+    """Returns the 6-page AASHRAY PDF dossier (5 analysis pages + 2D heat-flow map). Reuses cached analysis_id when supplied."""
+    try:
+        design = req.design
+        design.user_id = user.id if user else None
+        existing_clim = crud.get_climate_by_id(db, design.location_id)
+        validate_climate_for_simulation(existing_clim, design.location_id)
+        rooms = _load_rooms_for_request(db, req.rooms, req.floorplan_id, design.length_m, design.width_m)
+        crud.create_shelter(db, design)
+        pdf_bytes, filename = await run_in_threadpool(
+            analysis_service.generate_pdf, design, rooms, req.analysis_id
+        )
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Content-Length": str(len(pdf_bytes)),
+                "X-AASHRAY-Report-Pages": str(REPORT_PAGE_COUNT),
+            },
+        )
+    except HTTPException:
+        raise
+    except WeatherUnavailableError as e:
+        raise HTTPException(status_code=422, detail={"error_code": "WEATHER_UNAVAILABLE", "message": str(e), "requires_epw_upload": True})
+    except MaterialDataUnavailableError as e:
+        raise HTTPException(status_code=422, detail={"error_code": "MATERIAL_UNAVAILABLE", "message": str(e), "missing_properties": e.missing_properties})
+    except ElmerConfigurationError as e:
+        raise HTTPException(status_code=503, detail={"error_code": "ELMER_NOT_CONFIGURED", "message": str(e)})
+    except ElmerExecutionError as e:
+        raise HTTPException(status_code=500, detail={"error_code": "ELMER_EXECUTION_FAILED", "message": str(e)})
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"PDF report generation error: {str(e)}")
+
+
+@app.get("/api/analysis/{analysis_id}")
+def get_cached_analysis(
+    analysis_id: str,
+    user = Depends(get_optional_current_user),
+):
+    """Returns a cached analysis bundle (baseline + modified Elmer results) for UI review."""
+    bundle = analysis_service.get_cached(analysis_id)
+    if not bundle:
+        raise HTTPException(status_code=404, detail="Analysis not found or expired (server cache keeps the last 12 runs).")
+    return bundle
 

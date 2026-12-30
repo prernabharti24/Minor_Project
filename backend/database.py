@@ -5,7 +5,7 @@ from dotenv import load_dotenv
 # Disable SQLAlchemy Cython C-extension to avoid Windows DLL control blocking
 os.environ.setdefault("DISABLE_SQLALCHEMY_CEXT", "1")
 
-# Load environment variables from possible locations
+# Load environment variables from possible locations (backend/.env has highest priority, without overriding explicit OS env vars)
 env_paths = [
     os.path.join(os.path.dirname(__file__), ".env"),
     os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env"),
@@ -13,7 +13,7 @@ env_paths = [
 ]
 for ep in env_paths:
     if os.path.exists(ep):
-        load_dotenv(ep, override=True)
+        load_dotenv(ep, override=False)
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker, declarative_base
@@ -144,6 +144,11 @@ def init_db():
             res_fp_shelter = conn.execute(text("SHOW COLUMNS FROM floorplans LIKE 'shelter_id'")).fetchone()
             if not res_fp_shelter:
                 conn.execute(text("ALTER TABLE floorplans ADD COLUMN shelter_id VARCHAR(100) NULL"))
+                conn.commit()
+
+            res_fp_layout = conn.execute(text("SHOW COLUMNS FROM floorplans LIKE 'layout_json'")).fetchone()
+            if not res_fp_layout:
+                conn.execute(text("ALTER TABLE floorplans ADD COLUMN layout_json TEXT NULL"))
                 conn.commit()
 
             try:

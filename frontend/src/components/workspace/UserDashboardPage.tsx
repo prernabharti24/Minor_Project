@@ -139,7 +139,7 @@ function ProjectCard({
       {/* Simulation badge */}
       {project.has_simulation && project.temp_at_2am !== undefined && (
         <div className="bg-[#F5F7F5] rounded-xl px-3 py-2 flex items-center justify-between text-xs">
-          <span className="text-gray-500 font-medium">2 AM Indoor Temp</span>
+          <span className="text-gray-500 font-medium">Overnight Min Indoor Temp</span>
           <span className="font-bold text-forest font-mono">{project.temp_at_2am.toFixed(1)}°C</span>
         </div>
       )}
@@ -226,7 +226,7 @@ function EmptyState({ icon: Icon, title, subtitle, action }: {
 
 // ─── Main Page Component ──────────────────────────────────────────────────────
 export const UserDashboardPage: React.FC = () => {
-  const { currentUser, authToken, loadProject, setActivePage, setIsOnboardingOpen } = useShelter();
+  const { currentUser, authToken, loadProject, setActivePage, startDesign } = useShelter();
 
   const [dashboard, setDashboard] = useState<UserDashboardData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -371,7 +371,7 @@ export const UserDashboardPage: React.FC = () => {
 
           <div className="flex items-center gap-2 shrink-0">
             <button
-              onClick={() => { setIsOnboardingOpen(true); setActivePage('dashboard'); }}
+              onClick={startDesign}
               className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-forest hover:bg-teal-700 text-white font-semibold text-xs shadow-md transition-all active:scale-95"
             >
               <PlusCircle className="w-4 h-4" />
@@ -474,7 +474,7 @@ export const UserDashboardPage: React.FC = () => {
                   action={
                     activeTab === 'active' ? (
                       <button
-                        onClick={() => { setIsOnboardingOpen(true); setActivePage('dashboard'); }}
+                        onClick={startDesign}
                         className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-forest text-white font-semibold text-sm transition-all active:scale-95 hover:bg-teal-700"
                       >
                         <PlusCircle className="w-4 h-4" /> Start New Design
@@ -530,10 +530,10 @@ export const UserDashboardPage: React.FC = () => {
           {
             icon: Layers,
             color: 'bg-mint text-forest',
-            title: '3D Design Studio',
-            desc: 'Configure shelter dimensions, materials, and orientation.',
-            action: () => setActivePage('design'),
-            label: 'Open Studio'
+            title: 'Design Shelter',
+            desc: 'Upload a floor plan to detect dimensions, then choose materials and orientation.',
+            action: startDesign,
+            label: 'Start Designing'
           },
           {
             icon: Thermometer,

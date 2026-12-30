@@ -9,7 +9,7 @@ import {
 } from 'lucide-react';
 
 export const HomePage: React.FC = () => {
-  const { setIsOnboardingOpen } = useShelter();
+  const { startDesign } = useShelter();
 
   return (
     <div className="pb-20">
@@ -51,7 +51,7 @@ export const HomePage: React.FC = () => {
           {/* Primary CTA Buttons */}
           <div className="mt-7 flex flex-col sm:flex-row items-center justify-center gap-4">
             <button
-              onClick={() => setIsOnboardingOpen(true)}
+              onClick={startDesign}
               className="w-full sm:w-auto px-8 py-3.5 rounded-xl bg-forest hover:bg-teal-dark text-white font-bold text-base shadow-xl hover:shadow-2xl transition-all duration-200 flex items-center justify-center space-x-3 active:scale-95 group cursor-pointer"
             >
               <Sparkles className="w-5 h-5 text-solar group-hover:rotate-12 transition-transform" />

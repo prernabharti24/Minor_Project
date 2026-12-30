@@ -214,6 +214,7 @@ class FloorPlanModel(Base):
     user_corrected_height_m = Column(Float, nullable=True)
     scale_ratio = Column(String(50), nullable=True)
     reference_measurement_m = Column(Float, nullable=True)
+    layout_json = Column(Text, nullable=True)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 

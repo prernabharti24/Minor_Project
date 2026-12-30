@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 
 export const EnvelopeHeatExchange: React.FC = () => {
-  const { setActivePage, setIsOnboardingOpen } = useShelter();
+  const { setActivePage, startDesign } = useShelter();
   const [mode, setMode] = useState<'day' | 'night'>('day');
 
   return (
@@ -327,7 +327,7 @@ export const EnvelopeHeatExchange: React.FC = () => {
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5 text-center">
           
           <button
-            onClick={() => setIsOnboardingOpen(true)}
+            onClick={startDesign}
             className="p-3.5 rounded-2xl bg-[#FAF9F5] hover:bg-white border border-[#E5E3D8] hover:border-forest/30 transition-all flex flex-col items-center group cursor-pointer text-left"
           >
             <div className="w-8 h-8 rounded-xl bg-soft-blue text-[#1E3A8A] flex items-center justify-center font-bold text-xs mb-1.5 group-hover:scale-105 transition-transform">
@@ -338,7 +338,7 @@ export const EnvelopeHeatExchange: React.FC = () => {
           </button>
 
           <button
-            onClick={() => setActivePage('design')}
+            onClick={startDesign}
             className="p-3.5 rounded-2xl bg-[#FAF9F5] hover:bg-white border border-[#E5E3D8] hover:border-forest/30 transition-all flex flex-col items-center group cursor-pointer text-left"
           >
             <div className="w-8 h-8 rounded-xl bg-mint text-forest flex items-center justify-center font-bold text-xs mb-1.5 group-hover:scale-105 transition-transform">

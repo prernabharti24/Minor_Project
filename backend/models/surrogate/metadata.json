@@ -1,0 +1,440 @@
+{
+  "model_name": "AASHRAY XGBoost envelope surrogate",
+  "model_version": "surrogate-v1.0.0-120s",
+  "trained_at": "2026-12-26 18:16:35 UTC",
+  "xgboost_version": "3.5.0",
+  "n_samples": 120,
+  "n_features": 79,
+  "feature_names": [
+    "climate_out_mean_c",
+    "climate_out_min_c",
+    "climate_out_max_c",
+    "climate_out_swing_c",
+    "climate_hdd18_c_h",
+    "climate_cdd27_c_h",
+    "climate_ground_temp_c",
+    "climate_rh_mean_pct",
+    "climate_wind_mean_m_s",
+    "climate_ghi_mean_w_m2",
+    "climate_ghi_max_w_m2",
+    "climate_h_out_mean_w_m2k",
+    "climate_latitude_deg",
+    "climate_is_cold",
+    "climate_is_hot",
+    "climate_is_temperate",
+    "orientation_deg",
+    "orientation_sin",
+    "orientation_cos",
+    "front_solar_exposure",
+    "back_solar_exposure",
+    "left_solar_exposure",
+    "right_solar_exposure",
+    "max_facade_solar_exposure",
+    "mean_facade_solar_exposure",
+    "length_m",
+    "width_m",
+    "height_m",
+    "floor_area_m2",
+    "volume_m3",
+    "gross_wall_area_m2",
+    "net_wall_area_m2",
+    "window_count",
+    "window_area_m2",
+    "window_to_wall_ratio",
+    "window_to_floor_ratio",
+    "wall_thickness_m",
+    "wall_conductivity_w_mk",
+    "wall_density_kg_m3",
+    "wall_cp_j_kgk",
+    "wall_r_m2k_w",
+    "wall_areal_capacity_kj_m2k",
+    "wall_alpha",
+    "wall_emissivity",
+    "wall_r_total_m2k_w",
+    "wall_u_w_m2k",
+    "roof_thickness_m",
+    "roof_conductivity_w_mk",
+    "roof_density_kg_m3",
+    "roof_cp_j_kgk",
+    "roof_r_m2k_w",
+    "roof_areal_capacity_kj_m2k",
+    "roof_alpha",
+    "roof_emissivity",
+    "roof_r_total_m2k_w",
+    "roof_u_w_m2k",
+    "insulation_thickness_m",
+    "insulation_conductivity_w_mk",
+    "insulation_density_kg_m3",
+    "insulation_cp_j_kgk",
+    "insulation_r_m2k_w",
+    "glazing_u_w_m2k",
+    "glazing_shgc",
+    "glazing_area_shgc_m2",
+    "infiltration_ach",
+    "infiltration_heat_capacity_w_k",
+    "internal_heat_gain_w",
+    "internal_gain_density_w_m2",
+    "internal_convection_coeff",
+    "external_convection_coeff",
+    "ground_coupling_factor",
+    "wall_ua_w_k",
+    "roof_ua_w_k",
+    "window_ua_w_k",
+    "floor_ua_w_k",
+    "total_envelope_ua_w_k",
+    "alpha_wall_area_m2",
+    "alpha_roof_area_m2",
+    "front_solar_aperture_m2_exposure"
+  ],
+  "target_names": [
+    "min_indoor_temp_c",
+    "max_indoor_temp_c",
+    "mean_indoor_temp_c",
+    "total_heat_loss_kwh",
+    "thermal_damping_ratio",
+    "comfortable_percent"
+  ],
+  "dataset": {
+    "path": "C:\\Users\\PRERNA\\OneDrive\\Documents\\Mitte_Se_Mausam_tk\\Aashray\\backend\\training\\runs\\surrogate_xgboost\\elmer_dataset.json",
+    "label_source": "Real Elmer FEM transient simulations (3 spin-up days + 24 h reporting day) executed through ThermalSimulationService; no synthetic labels.",
+    "label_source_short": "real_elmer_transient_runs",
+    "generated_at": "2026-12-26 18:11:49 UTC",
+    "n_samples": 120,
+    "n_climates": 6,
+    "climate_counts": {
+      "shillong": 19,
+      "jaisalmer": 37,
+      "delhi": 15,
+      "ladakh": 17,
+      "dras": 22,
+      "bhopal": 10
+    },
+    "climate_ids": [
+      "bhopal",
+      "delhi",
+      "dras",
+      "jaisalmer",
+      "ladakh",
+      "shillong"
+    ],
+    "design": "6 weather zones x candidate palette x orientation x geometry/window/advanced-settings sampling"
+  },
+  "training": {
+    "algorithm": "native xgboost.Booster (one reg:squarederror booster per target)",
+    "params": {
+      "objective": "reg:squarederror",
+      "eval_metric": "rmse",
+      "tree_method": "hist",
+      "seed": 20261225,
+      "nthread": 4,
+      "verbosity": 0,
+      "max_depth": 4,
+      "min_child_weight": 4.0,
+      "eta": 0.04,
+      "subsample": 0.85,
+      "colsample_bytree": 0.7,
+      "lambda": 2.0,
+      "alpha": 0.1
+    },
+    "num_boost_round": 280,
+    "cv_folds": 5,
+    "cv_strategy": "climate-stratified, target-bucketed K-fold out-of-fold predictions",
+    "seed": 20261225,
+    "target_stats": {
+      "min_indoor_temp_c": {
+        "min": -17.73,
+        "max": 45.67,
+        "mean": 14.3763,
+        "std": 18.6131
+      },
+      "max_indoor_temp_c": {
+        "min": -12.11,
+        "max": 52.81,
+        "mean": 17.8904,
+        "std": 18.6016
+      },
+      "mean_indoor_temp_c": {
+        "min": -13.64,
+        "max": 47.73,
+        "mean": 16.1499,
+        "std": 18.5802
+      },
+      "total_heat_loss_kwh": {
+        "min": 18.81,
+        "max": 113.96,
+        "mean": 43.707,
+        "std": 17.9197
+      },
+      "thermal_damping_ratio": {
+        "min": 0.496,
+        "max": 0.95,
+        "mean": 0.8157,
+        "std": 0.1194
+      },
+      "comfortable_percent": {
+        "min": 0.0,
+        "max": 100.0,
+        "mean": 15.8334,
+        "std": 33.8228
+      }
+    },
+    "hyperparameter_search": [
+      {
+        "config": {
+          "max_depth": 2,
+          "min_child_weight": 3,
+          "eta": 0.05,
+          "subsample": 0.9,
+          "colsample_bytree": 0.8,
+          "num_boost_round": 260
+        },
+        "cv_overall": {
+          "mean_r2": 0.9342,
+          "min_r2": 0.8487,
+          "mean_mae_pct_of_range": 3.81
+        },
+        "seconds": 57.33
+      },
+      {
+        "config": {
+          "max_depth": 3,
+          "min_child_weight": 3,
+          "eta": 0.05,
+          "subsample": 0.9,
+          "colsample_bytree": 0.8,
+          "num_boost_round": 260
+        },
+        "cv_overall": {
+          "mean_r2": 0.9352,
+          "min_r2": 0.8518,
+          "mean_mae_pct_of_range": 3.73
+        },
+        "seconds": 41.81
+      },
+      {
+        "config": {
+          "max_depth": 3,
+          "min_child_weight": 2,
+          "eta": 0.04,
+          "subsample": 0.85,
+          "colsample_bytree": 0.7,
+          "num_boost_round": 340
+        },
+        "cv_overall": {
+          "mean_r2": 0.9323,
+          "min_r2": 0.8332,
+          "mean_mae_pct_of_range": 3.78
+        },
+        "seconds": 65.59
+      },
+      {
+        "config": {
+          "max_depth": 4,
+          "min_child_weight": 4,
+          "eta": 0.04,
+          "subsample": 0.85,
+          "colsample_bytree": 0.7,
+          "num_boost_round": 280
+        },
+        "cv_overall": {
+          "mean_r2": 0.9369,
+          "min_r2": 0.8553,
+          "mean_mae_pct_of_range": 3.74
+        },
+        "seconds": 77.76
+      }
+    ]
+  },
+  "metrics": {
+    "cv": {
+      "min_indoor_temp_c": {
+        "mae": 1.1223,
+        "rmse": 1.6193,
+        "r2": 0.9924,
+        "mae_pct_of_range": 1.77
+      },
+      "max_indoor_temp_c": {
+        "mae": 1.4591,
+        "rmse": 2.0925,
+        "r2": 0.9873,
+        "mae_pct_of_range": 2.25
+      },
+      "mean_indoor_temp_c": {
+        "mae": 1.1783,
+        "rmse": 1.6489,
+        "r2": 0.9921,
+        "mae_pct_of_range": 1.92
+      },
+      "total_heat_loss_kwh": {
+        "mae": 3.675,
+        "rmse": 4.7969,
+        "r2": 0.9283,
+        "mae_pct_of_range": 3.86
+      },
+      "thermal_damping_ratio": {
+        "mae": 0.0319,
+        "rmse": 0.0454,
+        "r2": 0.8553,
+        "mae_pct_of_range": 7.02
+      },
+      "comfortable_percent": {
+        "mae": 5.601,
+        "rmse": 12.3788,
+        "r2": 0.8661,
+        "mae_pct_of_range": 5.6
+      }
+    },
+    "cv_overall": {
+      "mean_r2": 0.9369,
+      "min_r2": 0.8553,
+      "mean_mae_pct_of_range": 3.74
+    },
+    "train": {
+      "min_indoor_temp_c": {
+        "mae": 0.1294,
+        "rmse": 0.2311,
+        "r2": 0.9998,
+        "mae_pct_of_range": 0.2
+      },
+      "max_indoor_temp_c": {
+        "mae": 0.191,
+        "rmse": 0.3367,
+        "r2": 0.9997,
+        "mae_pct_of_range": 0.29
+      },
+      "mean_indoor_temp_c": {
+        "mae": 0.1348,
+        "rmse": 0.2165,
+        "r2": 0.9999,
+        "mae_pct_of_range": 0.22
+      },
+      "total_heat_loss_kwh": {
+        "mae": 0.2779,
+        "rmse": 0.3888,
+        "r2": 0.9995,
+        "mae_pct_of_range": 0.29
+      },
+      "thermal_damping_ratio": {
+        "mae": 0.0075,
+        "rmse": 0.0108,
+        "r2": 0.9919,
+        "mae_pct_of_range": 1.64
+      },
+      "comfortable_percent": {
+        "mae": 0.4466,
+        "rmse": 1.1921,
+        "r2": 0.9988,
+        "mae_pct_of_range": 0.45
+      }
+    },
+    "train_note": "In-sample fit on the same Elmer runs; use cv metrics for generalisation."
+  },
+  "top_features": [
+    {
+      "feature": "climate_hdd18_c_h",
+      "gain_share": 0.25488,
+      "weight_share": 0.00075
+    },
+    {
+      "feature": "roof_u_w_m2k",
+      "gain_share": 0.11499,
+      "weight_share": 0.00217
+    },
+    {
+      "feature": "climate_ground_temp_c",
+      "gain_share": 0.08959,
+      "weight_share": 0.0005
+    },
+    {
+      "feature": "climate_out_max_c",
+      "gain_share": 0.08287,
+      "weight_share": 0.00936
+    },
+    {
+      "feature": "climate_wind_mean_m_s",
+      "gain_share": 0.06513,
+      "weight_share": 0.01746
+    },
+    {
+      "feature": "climate_out_min_c",
+      "gain_share": 0.04369,
+      "weight_share": 0.02255
+    },
+    {
+      "feature": "climate_out_swing_c",
+      "gain_share": 0.03857,
+      "weight_share": 0.01545
+    },
+    {
+      "feature": "climate_out_mean_c",
+      "gain_share": 0.03678,
+      "weight_share": 0.06615
+    },
+    {
+      "feature": "wall_ua_w_k",
+      "gain_share": 0.03295,
+      "weight_share": 0.02957
+    },
+    {
+      "feature": "climate_h_out_mean_w_m2k",
+      "gain_share": 0.02916,
+      "weight_share": 0.00434
+    },
+    {
+      "feature": "roof_r_total_m2k_w",
+      "gain_share": 0.02787,
+      "weight_share": 0.00668
+    },
+    {
+      "feature": "wall_r_total_m2k_w",
+      "gain_share": 0.02135,
+      "weight_share": 0.02021
+    },
+    {
+      "feature": "climate_ghi_mean_w_m2",
+      "gain_share": 0.01862,
+      "weight_share": 0.00259
+    },
+    {
+      "feature": "roof_ua_w_k",
+      "gain_share": 0.01507,
+      "weight_share": 0.03333
+    },
+    {
+      "feature": "insulation_cp_j_kgk",
+      "gain_share": 0.01212,
+      "weight_share": 0.00334
+    },
+    {
+      "feature": "total_envelope_ua_w_k",
+      "gain_share": 0.0119,
+      "weight_share": 0.02898
+    },
+    {
+      "feature": "volume_m3",
+      "gain_share": 0.00711,
+      "weight_share": 0.0228
+    },
+    {
+      "feature": "climate_latitude_deg",
+      "gain_share": 0.00696,
+      "weight_share": 0.00518
+    },
+    {
+      "feature": "glazing_area_shgc_m2",
+      "gain_share": 0.00664,
+      "weight_share": 0.01119
+    },
+    {
+      "feature": "max_facade_solar_exposure",
+      "gain_share": 0.0059,
+      "weight_share": 0.0213
+    }
+  ],
+  "scope_and_limitations": [
+    "Screening only: ranks candidate envelopes; the winner is always re-simulated in Elmer FEM.",
+    "Trained on real Elmer transient runs over the seeded Indian climate zones and curated palettes.",
+    "Predictions outside the sampled climate/material/geometry envelope are extrapolations.",
+    "Surrogate predictions are never written into the 5-page PDF report."
+  ]
+}

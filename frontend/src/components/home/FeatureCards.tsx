@@ -442,7 +442,13 @@ const SustainableHouseIllustration: React.FC = () => {
 /* MAIN FEATURE CARDS COMPONENT                                               */
 /* -------------------------------------------------------------------------- */
 export const FeatureCards: React.FC = () => {
-  const { setActivePage } = useShelter();
+  const { setActivePage, startDesign } = useShelter();
+
+  // Design-related cards go through the login-first design flow.
+  const openCard = (page: string) => {
+    if (page === 'design') startDesign();
+    else setActivePage(page);
+  };
 
   const cards = [
     {
@@ -461,7 +467,7 @@ export const FeatureCards: React.FC = () => {
       iconBg: 'bg-soft-blue text-[#1E3A8A]',
       title: 'Diurnal Transient Analysis',
       description:
-        'Clear 24-hour indoor vs outdoor temperature curves highlighting critical 2 AM minimums, sunset heat retention, and dominant heat-loss pathways.',
+        'Clear 24-hour indoor vs outdoor temperature curves highlighting critical overnight minimums, sunset heat retention, and dominant heat-loss pathways.',
       illustration: <DiurnalGraphIllustration />,
       page: 'simulation',
     },
@@ -471,7 +477,7 @@ export const FeatureCards: React.FC = () => {
       iconBg: 'bg-solar/50 text-forest',
       title: 'Calculated Recommendations',
       description:
-        'No guesswork or arbitrary scores. Real transient thermal deltas (e.g. +6.4°C higher 2 AM temperature) explain exactly why a recommended modification works.',
+        'No guesswork or arbitrary scores. Real transient thermal deltas (e.g. +6.4°C higher overnight minimum temperature) explain exactly why a recommended modification works.',
       illustration: <SustainableHouseIllustration />,
       page: 'results',
     },
@@ -486,12 +492,12 @@ export const FeatureCards: React.FC = () => {
           return (
             <div
               key={card.id}
-              onClick={() => setActivePage(card.page)}
+              onClick={() => openCard(card.page)}
               role="button"
               tabIndex={0}
               onKeyDown={e => {
                 if (e.key === 'Enter' || e.key === ' ') {
-                  setActivePage(card.page);
+                  openCard(card.page);
                 }
               }}
               className="bg-white rounded-3xl p-6 sm:p-7 border border-[#E2DFD2] hover:border-[#BEDEC6] shadow-sm hover:shadow-xl hover:-translate-y-1.5 transition-all duration-300 flex flex-col justify-between group cursor-pointer select-none text-left min-h-[300px] sm:min-h-[320px]"

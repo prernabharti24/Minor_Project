@@ -22,7 +22,13 @@ class ThermalSimulationRunRequest(BaseModel):
     initial_temp_c: Optional[float] = None
     steady_state_hour: int = Field(default=2, ge=0, le=23, description="Hour of day used for steady-state outdoor boundary if simulation_type='steady_state'")
     time_step_sec: int = Field(default=3600, ge=300, le=3600)
-    duration_hours: int = Field(default=24, ge=1, le=72)
+    duration_hours: int = Field(default=24, ge=1, le=72, description="Reporting window length in hours (last N hours of the run)")
+    spin_up_days: int = Field(
+        default=3,
+        ge=0,
+        le=10,
+        description="Number of full 24 h weather cycles simulated before the reporting window to remove initial-condition artefacts",
+    )
     extra_wall_layers: Optional[List[ThermalLayerInput]] = None
     extra_roof_layers: Optional[List[ThermalLayerInput]] = None
     climate_override: Optional[Dict[str, Any]] = None
@@ -120,14 +126,21 @@ class ThermalSimulationResult(BaseModel):
     mean_roof_heat_flux_w_m2: float
     thermal_damping_ratio: float
     thermal_lag_hours: float
+    initial_temp_c: Optional[float] = None
     comfort_verdict: str
     # Breakdown & spatial data for 3D contours
     surface_performance: List[SurfaceThermalPerformance]
     material_performance: List[MaterialThermalContribution]
     hourly_data: List[ElmerHourlyPoint]
     surface_temperatures_3d: Dict[str, float] = {}
+    directional_heat_flows: List[Dict[str, Any]] = []
     nodal_temperature_range_c: Dict[str, Any] = {}
     timestep_metadata: Dict[str, Any] = {}
+    simulation_assumptions: Dict[str, Any] = {}
+    # Reporting-day diagnostics (added with spin-up / periodic-day support)
+    reporting_window: Dict[str, Any] = {}
+    critical_points: Dict[str, Any] = {}
+    solar_metadata: Dict[str, Any] = {}
     # Provenance & solver execution metadata
     weather_provenance: Dict[str, Any] = {}
     solver_metadata: ElmerSolverMetadata

@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import threading
 import uuid
@@ -11,7 +12,7 @@ from .. import crud
 from ..database import SessionLocal
 from ..models import ShelterDesign
 from .boundary_conditions import build_boundary_conditions
-from .elmer_config import ElmerConfig, require_elmer_config
+from .elmer_config import ElmerConfig, get_elmer_working_dir, require_elmer_config
 from .elmer_service import run_elmer_solver
 from .material_properties import resolve_shelter_materials
 from .mesh_generator import generate_shelter_3d_mesh
@@ -23,6 +24,7 @@ from .result_parser import (
     parse_elmer_scalars,
 )
 from .sif_generator import generate_shelter_3d_sif
+from .solar_geometry import climate_sun_times, facade_solar_exposure, solar_position
 from .simulation_models import (
     ElmerHourlyPoint,
     ElmerSolverMetadata,
@@ -34,7 +36,7 @@ from .simulation_models import (
 )
 from .validation import compute_analytical_1d_heat_flux, validate_elmer_temperatures, validate_simulation_inputs
 
-SIMULATIONS_ROOT = os.path.join(os.path.dirname(__file__), "simulations")
+SIMULATIONS_ROOT = get_elmer_working_dir()
 
 
 class ThermalSimulationService:
@@ -50,7 +52,8 @@ class ThermalSimulationService:
     """
 
     def __init__(self):
-        os.makedirs(SIMULATIONS_ROOT, exist_ok=True)
+        self.simulations_root = get_elmer_working_dir()
+        os.makedirs(self.simulations_root, exist_ok=True)
         self._lock = threading.Lock()
         self._jobs: Dict[str, Dict[str, Any]] = {}
 
@@ -146,19 +149,32 @@ class ThermalSimulationService:
         return None
 
     def run_background(self, sim_id: str, req: ThermalSimulationRunRequest, user_id: Optional[str] = None) -> None:
-        with SessionLocal() as db:
-            try:
-                self.execute_simulation(req, sim_id=sim_id, user_id=user_id, db=db)
-            except Exception as exc:
-                self._set_job_state(sim_id, req.design.id, req.simulation_type, "failed", "Simulation failed", error=str(exc))
-                crud.update_thermal_simulation_record(
-                    db,
-                    sim_id,
-                    {
-                        "simulation_status": "failed",
-                        "completed_at": datetime.utcnow(),
-                    },
-                )
+        try:
+            with SessionLocal() as db:
+                try:
+                    self.execute_simulation(req, sim_id=sim_id, user_id=user_id, db=db)
+                except Exception as exc:
+                    self._set_job_state(sim_id, req.design.id, req.simulation_type, "failed", "Simulation failed", error=str(exc))
+                    try:
+                        crud.update_thermal_simulation_record(
+                            db,
+                            sim_id,
+                            {
+                                "simulation_status": "failed",
+                                "completed_at": datetime.utcnow(),
+                            },
+                        )
+                    except Exception:
+                        pass
+        except Exception as db_exc:
+            self._set_job_state(
+                sim_id,
+                req.design.id,
+                req.simulation_type,
+                "failed",
+                "Database error",
+                error=f"MySQL database error: {db_exc}",
+            )
 
     def execute_simulation(
         self,
@@ -172,7 +188,7 @@ class ThermalSimulationService:
         validate_simulation_inputs(design, req.simulation_type)
 
         sim_id = sim_id or f"elmer_{uuid.uuid4().hex[:12]}"
-        sim_dir = os.path.join(SIMULATIONS_ROOT, sim_id)
+        sim_dir = os.path.join(self.simulations_root, sim_id)
         results_dir = os.path.join(sim_dir, "results")
         os.makedirs(results_dir, exist_ok=True)
 
@@ -242,6 +258,13 @@ class ThermalSimulationService:
         )
 
         # 3. Build Boundary Conditions from Open-Meteo / EPW climate
+        # Transient runs simulate `spin_up_days` full weather cycles before the
+        # reporting window so the result no longer depends on the initial guess.
+        is_transient = req.simulation_type == "transient"
+        spin_up_days = int(req.spin_up_days) if is_transient else 0
+        report_hours = int(req.duration_hours) if is_transient else 24
+        total_hours = spin_up_days * 24 + report_hours if is_transient else 24
+
         self._set_job_state(sim_id, design.id, req.simulation_type, "running", "Generating ElmerSolver .sif & boundary conditions")
         bc_series = build_boundary_conditions(
             design=design,
@@ -249,15 +272,19 @@ class ThermalSimulationService:
             resolved_mats=resolved_mats,
             window_mesh_area_m2=mesh_info.window_mesh_area_m2,
             indoor_air_volume_m3=mesh_info.indoor_air_volume_m3,
-            duration_hours=req.duration_hours,
+            duration_hours=total_hours,
         )
 
+        daily_outdoor_mean = sum(bc_series.outdoor_temp_c[:24]) / 24.0
         t_init = (
             float(req.initial_temp_c)
             if req.initial_temp_c is not None
-            else round(sum(bc_series.outdoor_temp_c[:24]) / 24.0 + 4.0, 2)
+            else round(daily_outdoor_mean, 2)
         )
-        steps = 1 if req.simulation_type == "steady_state" else max(1, int(req.duration_hours * 3600 / req.time_step_sec))
+        if is_transient:
+            steps = max(1, int(round(total_hours * 3600.0 / req.time_step_sec)))
+        else:
+            steps = 1
 
         generate_shelter_3d_sif(
             work_dir=sim_dir,
@@ -286,19 +313,54 @@ class ThermalSimulationService:
         vtu_files = list_vtu_files(results_dir)
         if not vtu_files:
             raise RuntimeError("ElmerSolver finished without generating VTU output files.")
-
         vtu_paths = [os.path.join(results_dir, vf) for vf in vtu_files]
-        step_weights: Optional[List[float]] = None
         probe_times = probes.get("time") or []
-        if req.simulation_type == "transient" and len(probe_times) == len(vtu_paths) and len(probe_times) > 0:
-            step_weights = []
-            for idx, t_sec in enumerate(probe_times):
-                dt = t_sec if idx == 0 else max(1.0, t_sec - probe_times[idx - 1])
-                step_weights.append(dt)
+
+        # Restrict transient analysis to the reporting window at the end of the
+        # run.  With spin_up_days > 0 the solver outputs states at
+        # t = ts, 2*ts, ...; the first state of the reporting day (00:00 local
+        # clock) is the final step of the spin-up period.
+        report_step_count = max(1, int(round(report_hours * 3600.0 / req.time_step_sec))) if is_transient else 1
+        report_start_index = 0
+        report_end_index = len(vtu_paths)
+        if is_transient:
+            if len(probe_times) != len(vtu_paths) or len(probe_times) == 0:
+                raise RuntimeError(
+                    f"Timestep mismatch: Elmer produced {len(vtu_paths)} VTU files and {len(probe_times)} scalar rows."
+                )
+            if spin_up_days > 0:
+                report_start_index = max(0, int(round(spin_up_days * 24 * 3600.0 / req.time_step_sec)) - 1)
+                report_end_index = report_start_index + report_step_count
+                if report_end_index > len(vtu_paths):
+                    raise RuntimeError(
+                        f"Reporting window [{report_start_index}, {report_end_index}) exceeds Elmer output rows ({len(vtu_paths)})."
+                    )
+            else:
+                report_start_index = 0
+                report_end_index = len(vtu_paths)
+            report_vtu_paths = vtu_paths[report_start_index:report_end_index]
+            report_probes: Dict[str, List[float]] = {}
+            for key, series in probes.items():
+                if isinstance(series, list) and len(series) == len(vtu_paths):
+                    report_probes[key] = series[report_start_index:report_end_index]
+                else:
+                    report_probes[key] = series
+            report_probe_times = report_probes.get("time") or []
+            if spin_up_days > 0:
+                step_weights: Optional[List[float]] = [float(req.time_step_sec)] * len(report_vtu_paths)
+            else:
+                step_weights = []
+                for idx, t_sec in enumerate(report_probe_times):
+                    dt = t_sec if idx == 0 else max(1.0, t_sec - report_probe_times[idx - 1])
+                    step_weights.append(dt)
+        else:
+            report_vtu_paths = vtu_paths
+            report_probes = probes
+            step_weights = None
 
         vtu_surface_data = compute_surface_heat_transfer_from_vtu(
             mesh_dir=mesh_info.mesh_dir,
-            vtu_paths=vtu_paths,
+            vtu_paths=report_vtu_paths,
             step_weights=step_weights,
         )
         last_vtu = vtu_surface_data["last_vtu"]
@@ -315,21 +377,28 @@ class ThermalSimulationService:
         )
 
         # 6. Build Structured Thermal Metrics & Hourly Series from Elmer Results
+        report_vtu_files = [os.path.basename(p) for p in report_vtu_paths]
         result = self._assemble_result(
             sim_id=sim_id,
             req=req,
             climate=climate,
             resolved_mats=resolved_mats,
             bc_series=bc_series,
-            probes=probes,
+            probes=report_probes,
             last_vtu=last_vtu,
             vtu_surface_data=vtu_surface_data,
             surface_temps_3d=surface_temps_3d,
             mesh_info=mesh_info,
             exec_res=exec_res,
-            vtu_files=vtu_files,
+            vtu_files=report_vtu_files,
             sim_dir=sim_dir,
             cfg=cfg,
+            spin_up_days=spin_up_days,
+            report_hours=report_hours,
+            total_hours=total_hours,
+            report_step_count=len(report_vtu_paths),
+            report_start_index=report_start_index,
+            initial_temp_c=t_init,
         )
 
         result_json_path = os.path.join(sim_dir, "elmer_result.json")
@@ -381,6 +450,41 @@ class ThermalSimulationService:
                 return float(values[i] + alpha * (values[i + 1] - values[i]))
         return float(values[-1])
 
+    @staticmethod
+    def _phase_lag_hours(in_temps: List[float], out_temps: List[float], step_hours: float) -> float:
+        """Circular cross-correlation lag (hours) of indoor temperature relative to outdoor temperature.
+
+        Uses the full periodic reporting day so the estimate is independent of which hour
+        happens to be the warmest.  Positive values mean the indoor peak follows the outdoor
+        peak (thermal mass phase lag).  Returns 0.0 when either series is flat or the
+        correlation peak is too weak to be meaningful.
+        """
+        n = len(in_temps)
+        if n < 4 or step_hours <= 0.0:
+            return 0.0
+        in_mean = sum(in_temps) / n
+        out_mean = sum(out_temps) / n
+        in_dev = [v - in_mean for v in in_temps]
+        out_dev = [v - out_mean for v in out_temps]
+        in_var = sum(v * v for v in in_dev)
+        out_var = sum(v * v for v in out_dev)
+        if in_var <= 1e-6 or out_var <= 1e-6:
+            return 0.0
+        denom = math.sqrt(in_var * out_var)
+        best_lag = 0
+        best_corr = -2.0
+        for lag in range(n):
+            s = 0.0
+            for i in range(n):
+                s += in_dev[i] * out_dev[(i - lag) % n]
+            corr = s / denom
+            if corr > best_corr + 1e-9:
+                best_corr = corr
+                best_lag = lag
+        if best_corr <= 0.05:
+            return 0.0
+        return float(best_lag) * step_hours
+
     def _assemble_result(
         self,
         *,
@@ -398,8 +502,15 @@ class ThermalSimulationService:
         vtu_files: List[str],
         sim_dir: str,
         cfg: ElmerConfig,
+        spin_up_days: int = 0,
+        report_hours: int = 24,
+        total_hours: int = 24,
+        report_step_count: int = 24,
+        report_start_index: int = 0,
+        initial_temp_c: Optional[float] = None,
     ) -> ThermalSimulationResult:
         design = req.design
+        is_transient = req.simulation_type == "transient"
         L, W, H = design.length_m, design.width_m, design.height_m
         area_roof_geom = L * W
         area_win_geom = design.window_count * design.window_width_m * design.window_height_m
@@ -436,6 +547,31 @@ class ThermalSimulationService:
         else:
             probe_times = [float((req.steady_state_hour % 24) * 3600)]
 
+        solar_meta = climate_sun_times(climate)
+        sunrise_hour = float(solar_meta["sunrise_hour"])
+        sunset_hour = float(solar_meta["sunset_hour"])
+        daylight_hours = float(solar_meta.get("daylight_hours", 0.0))
+        lat_c = float(climate.get("latitude", 28.6))
+        lon_c = float(climate.get("longitude", 77.2))
+        tz_c = float(climate.get("timezone_offset_hours", 5.5))
+        doy_c = int(solar_meta["day_of_year"])
+        if daylight_hours > 0.0:
+            noon_hours = (sunrise_hour + daylight_hours / 2.0) % 24.0
+            noon_pos = solar_position(lat_c, lon_c, doy_c, noon_hours, tz_c)
+            solar_meta["solar_noon_hour"] = round(noon_hours, 3)
+            solar_meta["peak_altitude_deg"] = noon_pos["altitude_deg"]
+            solar_meta["noon_azimuth_deg"] = noon_pos["azimuth_deg"]
+        else:
+            solar_meta["solar_noon_hour"] = 12.0
+            solar_meta["peak_altitude_deg"] = 0.0
+            solar_meta["noon_azimuth_deg"] = 0.0
+        solar_meta["facade_exposure"] = facade_solar_exposure(climate, design.orientation_deg, doy_c)
+        solar_meta["orientation_deg"] = design.orientation_deg
+
+        def _near_hour(hour_float: float, target: float, window: float) -> bool:
+            diff = abs(((hour_float - target + 12.0) % 24.0) - 12.0)
+            return diff <= window
+
         hourly_points: List[ElmerHourlyPoint] = []
         total_loss_wh = 0.0
         total_solar_wh = 0.0
@@ -446,7 +582,8 @@ class ThermalSimulationService:
             t_in = indoor_series[-1]
             t_out = bc_series.outdoor_temp_c[h]
             q_net_w = ts_series["net_envelope_transfer_w"][-1]
-            q_sol_w = max(0.0, area_win_geom * resolved_mats.glazing_shgc * bc_series.solar_irradiance_w_m2[h])
+            # Use the exact window-transmitted solar power injected into the solver.
+            q_sol_w = max(0.0, float(bc_series.solar_gain_w[h]))
             total_loss_wh = max(0.0, q_net_w) * 24.0
             total_solar_wh = q_sol_w * 24.0
 
@@ -470,22 +607,32 @@ class ThermalSimulationService:
                     roof_heat_flux_w_m2=round(ts_series["roof_flux_w_m2"][-1], 2),
                     total_heat_loss_w=round(q_net_w, 1),
                     solar_gain_w=round(q_sol_w, 1),
-                    is_sunset=(h == 18),
+                    is_sunset=_near_hour(float(h), sunset_hour, 0.5),
                     is_2am=(h == 2),
-                    is_sunrise=(h == 6),
+                    is_sunrise=_near_hour(float(h), sunrise_hour, 0.5),
                 )
             )
         else:
+            step_hours_nominal = req.time_step_sec / 3600.0
             for idx in range(n_rows):
                 t_sec = float(probe_times[idx])
-                dt_sec = t_sec if idx == 0 else max(1.0, t_sec - float(probe_times[idx - 1]))
-                step_hours = dt_sec / 3600.0
+                if spin_up_days > 0:
+                    # The state at T0 represents the interval [T0, T0 + dt).
+                    step_hours = step_hours_nominal
+                else:
+                    dt_sec = t_sec if idx == 0 else max(1.0, t_sec - float(probe_times[idx - 1]))
+                    step_hours = dt_sec / 3600.0
 
                 total_minutes = int(round(t_sec / 60.0))
-                hh = total_minutes // 60
-                mm = total_minutes % 60
+                tod_minutes = total_minutes % 1440
+                hh = tod_minutes // 60
+                mm = tod_minutes % 60
+                # Legacy single-day runs (no spin-up) traditionally label midnight as 24:00.
+                if spin_up_days == 0 and idx == n_rows - 1 and idx > 0 and mm == 0 and hh == 0:
+                    hh = 24
                 time_label = f"{hh:02d}:{mm:02d}"
-                hour_val = hh
+                hour_val = hh % 24
+                hour_float = (t_sec / 3600.0) % 24.0
 
                 t_in = indoor_series[idx]
                 t_out = self._interp_series(bc_series.times_sec, bc_series.outdoor_temp_c, t_sec)
@@ -496,7 +643,9 @@ class ThermalSimulationService:
                 wind_dir = self._interp_series(bc_series.times_sec, bc_series.wind_direction_deg, t_sec)
 
                 q_net_w = ts_series["net_envelope_transfer_w"][idx]
-                q_sol_w = max(0.0, area_win_geom * resolved_mats.glazing_shgc * ghi * 0.65)
+                # Report the solar power that was actually injected through the
+                # window boundary (same directional series used in the .sif body force).
+                q_sol_w = max(0.0, self._interp_series(bc_series.times_sec, bc_series.solar_gain_w, t_sec))
                 total_loss_wh += max(0.0, q_net_w) * step_hours
                 total_solar_wh += q_sol_w * step_hours
 
@@ -520,9 +669,9 @@ class ThermalSimulationService:
                         roof_heat_flux_w_m2=round(ts_series["roof_flux_w_m2"][idx], 2),
                         total_heat_loss_w=round(q_net_w, 1),
                         solar_gain_w=round(q_sol_w, 1),
-                        is_sunset=(hh % 24 == 18 and mm == 0),
+                        is_sunset=_near_hour(hour_float, sunset_hour, max(0.25, step_hours / 2.0)),
                         is_2am=(hh % 24 == 2 and mm == 0),
-                        is_sunrise=(hh % 24 == 6 and mm == 0),
+                        is_sunrise=_near_hour(hour_float, sunrise_hour, max(0.25, step_hours / 2.0)),
                     )
                 )
 
@@ -532,17 +681,57 @@ class ThermalSimulationService:
         min_in = min(in_temps)
         max_in = max(in_temps)
         mean_out = sum(out_temps) / len(out_temps)
-        p_2am = next((p for p in hourly_points if p.is_2am), hourly_points[0])
+        p_2am = next((p for p in hourly_points if p.is_2am), None)
+        if p_2am is None:
+            if is_transient:
+                p_2am = min(hourly_points, key=lambda p: min(abs(p.hour - 2), 24 - abs(p.hour - 2)))
+            else:
+                p_2am = hourly_points[0]
+
+        coldest_in_pt = min(hourly_points, key=lambda p: p.indoor_temp_c)
+        warmest_in_pt = max(hourly_points, key=lambda p: p.indoor_temp_c)
+        coldest_out_pt = min(hourly_points, key=lambda p: p.outdoor_temp_c)
+        peak_loss_pt = max(hourly_points, key=lambda p: p.total_heat_loss_w)
+        critical_points = {
+            "coldest_indoor": {
+                "value_c": coldest_in_pt.indoor_temp_c,
+                "hour": coldest_in_pt.hour,
+                "time_label": coldest_in_pt.time_label,
+                "time_sec": coldest_in_pt.time_sec,
+            },
+            "warmest_indoor": {
+                "value_c": warmest_in_pt.indoor_temp_c,
+                "hour": warmest_in_pt.hour,
+                "time_label": warmest_in_pt.time_label,
+                "time_sec": warmest_in_pt.time_sec,
+            },
+            "coldest_outdoor": {
+                "value_c": coldest_out_pt.outdoor_temp_c,
+                "hour": coldest_out_pt.hour,
+                "time_label": coldest_out_pt.time_label,
+                "time_sec": coldest_out_pt.time_sec,
+            },
+            "peak_heat_loss": {
+                "value_w": peak_loss_pt.total_heat_loss_w,
+                "value_kw": round(peak_loss_pt.total_heat_loss_w / 1000.0, 3),
+                "hour": peak_loss_pt.hour,
+                "time_label": peak_loss_pt.time_label,
+                "time_sec": peak_loss_pt.time_sec,
+            },
+        }
 
         delta_in = max_in - min_in
         delta_out = max(out_temps) - min(out_temps)
-        damping = max(0.0, min(0.95, 1.0 - (delta_in / max(0.1, delta_out)))) if req.simulation_type == "transient" and len(hourly_points) > 1 else 0.0
+        if is_transient and len(hourly_points) > 1 and delta_out > 0.1:
+            damping = max(0.0, min(0.95, 1.0 - (delta_in / delta_out)))
+        else:
+            damping = 0.0
 
-        out_peak_idx = out_temps.index(max(out_temps))
-        in_peak_idx = in_temps.index(max_in)
-        t_out_peak_h = (hourly_points[out_peak_idx].time_sec or 0.0) / 3600.0
-        t_in_peak_h = (hourly_points[in_peak_idx].time_sec or 0.0) / 3600.0
-        lag_h = float((t_in_peak_h - t_out_peak_h) % 24.0) if len(hourly_points) > 1 else 0.0
+        if is_transient and len(hourly_points) > 1:
+            sample_step_hours = max(1.0, report_hours * 3600.0 / len(hourly_points)) / 3600.0
+            lag_h = self._phase_lag_hours(in_temps, out_temps, sample_step_hours)
+        else:
+            lag_h = 0.0
 
         # Surface-integrated heat flux & transfer from Elmer VTU FluxSolver (Q = integral(q . n) dA)
         walls_vtu = surf_map["walls_envelope"]
@@ -692,11 +881,32 @@ class ThermalSimulationService:
         )
 
         last_point = hourly_points[-1]
+        first_point = hourly_points[0]
+        reporting_window = {
+            "spin_up_days": spin_up_days,
+            "reporting_hours": report_hours,
+            "total_simulated_hours": total_hours,
+            "time_step_sec": req.time_step_sec if is_transient else None,
+            "reporting_steps": len(hourly_points),
+            "report_start_time_sec": first_point.time_sec,
+            "report_end_time_sec": last_point.time_sec,
+            "report_start_label": first_point.time_label,
+            "report_end_label": last_point.time_label,
+            "initial_temp_c": round(float(initial_temp_c), 2) if initial_temp_c is not None else None,
+            "weather_cycle_hours": 24,
+            "note": (
+                f"{spin_up_days} full 24 h weather cycle(s) simulated before the reporting window; "
+                "all reported metrics, hourly series and critical points are taken from the reporting window only."
+                if spin_up_days > 0
+                else "Single-day run without spin-up; reporting window starts at the beginning of the simulation."
+            ),
+        }
         nodal_range = {
             "min_c": round(min(last_vtu.temperatures), 2),
             "max_c": round(max(last_vtu.temperatures), 2),
             "mean_c": round(sum(last_vtu.temperatures) / len(last_vtu.temperatures), 2),
             "timestep_index": len(vtu_files),
+            "reporting_step_index": len(hourly_points),
             "time_sec": last_point.time_sec,
             "time_label": last_point.time_label,
             "vtu_file": vtu_files[-1],
@@ -705,11 +915,13 @@ class ThermalSimulationService:
         timestep_meta = {
             "simulation_type": req.simulation_type,
             "time_step_sec": req.time_step_sec if req.simulation_type == "transient" else None,
-            "duration_hours": req.duration_hours if req.simulation_type == "transient" else None,
+            "duration_hours": report_hours if req.simulation_type == "transient" else None,
+            "spin_up_days": spin_up_days,
+            "total_simulated_hours": total_hours if req.simulation_type == "transient" else None,
             "total_timesteps": len(hourly_points),
-            "start_time_sec": hourly_points[0].time_sec,
+            "start_time_sec": first_point.time_sec,
             "end_time_sec": last_point.time_sec,
-            "start_time_label": hourly_points[0].time_label,
+            "start_time_label": first_point.time_label,
             "end_time_label": last_point.time_label,
             "nodal_snapshot_vtu_file": vtu_files[-1],
             "nodal_snapshot_time_label": last_point.time_label,
@@ -727,6 +939,7 @@ class ThermalSimulationService:
             mean_indoor_temp_c=round(mean_in, 2),
             min_indoor_temp_c=round(min_in, 2),
             max_indoor_temp_c=round(max_in, 2),
+            initial_temp_c=reporting_window["initial_temp_c"],
             indoor_temp_at_2am_c=round(p_2am.indoor_temp_c, 2),
             outdoor_temp_at_2am_c=round(p_2am.outdoor_temp_c, 2),
             mean_outdoor_temp_c=round(mean_out, 2),
@@ -742,8 +955,38 @@ class ThermalSimulationService:
             material_performance=mat_perf,
             hourly_data=hourly_points,
             surface_temperatures_3d=surface_temps_3d,
+            directional_heat_flows=vtu_surface_data.get("directional_heat_flows", []),
             nodal_temperature_range_c=nodal_range,
             timestep_metadata=timestep_meta,
+            reporting_window=reporting_window,
+            critical_points=critical_points,
+            solar_metadata=solar_meta,
+            simulation_assumptions={
+                "initial_temp_c": reporting_window["initial_temp_c"],
+                "reporting_window": reporting_window,
+                "directly_simulated_fields": [
+                    "3D nodal temperature field T(x,y,z,t) from ElmerSolver HeatSolve",
+                    "3D heat flux vector q = -k*grad(T) from ElmerSolver FluxSolver",
+                    "Surface-integrated heat transfer Q = integral(q . n) dA and mean surface flux per envelope element",
+                    "Transient indoor air, wall, and roof probe temperatures from SaveScalars (scalars.dat)",
+                ],
+                "post_processed_estimates": [
+                    "1D steady-state analytical wall U-value and thermal resistance check",
+                    "Transmitted window passive solar gain total (SHGC * GHI * glazing area)",
+                    "Diurnal thermal damping ratio and peak-to-peak phase lag hours",
+                ],
+                "spatial_zoning": "Single-zone 3D indoor air cavity (Body 6) coupled to exterior walls, roof, insulation, floor plinth, and window/infiltration patch; room-level subdivision is not modeled in the 3D mesh.",
+                "units": {
+                    "temperature": "degC",
+                    "heat_flux": "W/m2",
+                    "heat_transfer": "W",
+                    "energy": "kWh",
+                    "conductivity": "W/(m*K)",
+                    "density": "kg/m3",
+                    "specific_heat": "J/(kg*K)",
+                },
+                "sign_convention": "Positive heat_flux_w_m2 / heat_transfer_w indicates outward_loss; negative indicates inward_gain.",
+            },
             weather_provenance={
                 "location_id": climate.get("id"),
                 "location_name": climate.get("name"),
@@ -781,9 +1024,13 @@ class ThermalSimulationService:
 
         w_pct = walls_surf.heat_loss_percent if walls_surf else 0.0
         r_pct = roof_surf.heat_loss_percent if roof_surf else 0.0
+        # The window boundary patch carries both glazing conduction and the
+        # scheduled air-infiltration conductance in Elmer, so infiltration heat
+        # transfer is already included in `windows_percent`.  Do not invent a
+        # separate residual ventilation share.
         win_pct = win_surf.heat_loss_percent if win_surf else 0.0
         g_pct = floor_surf.heat_loss_percent if floor_surf else 0.0
-        v_pct = max(0.0, round(100.0 - (w_pct + r_pct + win_pct + g_pct), 1))
+        v_pct = 0.0
 
         candidates = [
             ("Roof", r_pct),
@@ -866,36 +1113,56 @@ class ThermalSimulationService:
         rec_dict = current_design.model_dump()
         rec_dict["id"] = f"{current_design.id}_optimized"
         rec_dict["name"] = f"AASHRAY Elmer-Optimized Design ({current_design.shelter_type})"
+        adv = rec_dict.setdefault("advanced_settings", {})
+        adv["infiltration_rate_ach"] = min(0.6, float(adv.get("infiltration_rate_ach", 1.0)))
 
         hourly_t = (climate or {}).get("hourly_outdoor_temp", [])
         mean_out = (sum(hourly_t) / len(hourly_t)) if hourly_t else 10.0
         min_out = min(hourly_t) if hourly_t else 0.0
-        is_cold = current_design.location_id in ["ladakh", "dras", "shillong"] or mean_out < 16.0 or min_out < 8.0
+        is_cold = (
+            current_design.location_id in ["ladakh", "dras", "shillong"]
+            or str((climate or {}).get("design_day", "")).lower().find("winter") >= 0
+            or mean_out < 16.0
+            or min_out < 8.0
+        )
 
-        reasons = []
+        reasons: List[str] = []
         if is_cold:
-            if rec_dict["wall_material_id"] in ["red_brick", "concrete_block", "local_stone", "rcc_wall_m25"]:
+            if rec_dict["wall_material_id"] in ["red_brick", "concrete_block", "local_stone", "rcc_wall_m25", "cseb_blocks"]:
                 rec_dict["wall_material_id"] = "adobe_mud"
-                reasons.append("Replaced high-conductivity masonry with 300mm Sun-Dried Adobe Mud brick to increase thermal capacitance and resistance.")
-            if rec_dict["roof_material_id"] in ["rcc_concrete", "rcc_m30_dense", "cgi_sheet"]:
+                reasons.append("Replaced high-conductivity masonry with 300 mm Sun-Dried Adobe Mud brick (k=0.52 W/mK) for higher thermal resistance and capacitance.")
+            if rec_dict["roof_material_id"] in ["rcc_concrete", "rcc_concrete_m25", "rcc_m30_dense", "cgi_sheet"]:
                 rec_dict["roof_material_id"] = "mud_straw_timber"
-                reasons.append("Upgraded roof to Mud-Plastered Poplar Timber & Straw assembly to cut overhead conductive heat loss.")
+                reasons.append("Upgraded roof to Mud-Plastered Poplar Timber & Straw assembly (R=0.43 m²K/W) to cut overhead conductive heat loss.")
             if rec_dict["insulation_id"] == "none":
-                rec_dict["insulation_id"] = "xps_100" if current_design.location_id == "dras" else "straw_woodwool"
-                reasons.append("Added continuous thermal insulation lining to walls and roof to eliminate envelope thermal bridges.")
-            if rec_dict["glazing_id"] == "single_clear":
+                rec_dict["insulation_id"] = "xps_100"
+                reasons.append("Added 100 mm XPS insulation lining (R=3.45 m²K/W) to walls and roof to reduce envelope heat loss.")
+            if rec_dict["glazing_id"] != "double_low_e":
                 rec_dict["glazing_id"] = "double_low_e"
-                reasons.append("Upgraded fenestration to Double Glazed Low-E Argon IGU (U=1.6 W/m²K).")
+                reasons.append("Upgraded fenestration to Double Glazed Low-E Argon IGU (U=1.6 W/m²K) to retain heat at night.")
             rec_dict["orientation_deg"] = 180.0
-            reasons.append("Oriented main glazed facade due South (180°) for winter passive solar gain.")
-            rec_dict["advanced_settings"]["infiltration_rate_ach"] = 0.6
+            reasons.append("Oriented the window facade due South (180°) for maximum winter passive solar gain.")
+            adv["solar_absorptance_override"] = max(0.78, float(adv.get("solar_absorptance_override") or 0.0)) if adv.get("solar_absorptance_override") is not None else 0.78
+            reasons.append("Specified dark solar-absorbing exterior finish (α≈0.78) to harvest low-angle winter sun on walls and roof.")
+            reasons.append("Tightened air infiltration to 0.6 ACH to limit cold draughts.")
         else:
-            rec_dict["wall_material_id"] = "rammed_earth"
-            reasons.append("Specified 350mm Stabilized Rammed Earth for high thermal mass phase lag.")
-            rec_dict["roof_material_id"] = "mud_straw_timber"
-            rec_dict["insulation_id"] = "straw_woodwool"
-            rec_dict["glazing_id"] = "double_low_e"
-            reasons.append("Added wood-wool insulation and Low-E glazing to curb midday solar heat gain.")
+            if rec_dict["wall_material_id"] in ["red_brick", "concrete_block", "local_stone", "rcc_wall_m25", "cseb_blocks", "sandstone_masonry"]:
+                rec_dict["wall_material_id"] = "adobe_mud"
+                reasons.append("Replaced high-conductivity masonry with 300 mm Sun-Dried Adobe Mud brick for thermal mass and lower daytime heat transmission.")
+            if rec_dict["roof_material_id"] in ["rcc_concrete", "rcc_concrete_m25", "rcc_m30_dense", "cgi_sheet"]:
+                rec_dict["roof_material_id"] = "mud_straw_timber"
+                reasons.append("Upgraded roof to Mud-Plastered Poplar Timber & Straw assembly (R=0.43 m²K/W) with a light reflective top coat.")
+            if rec_dict["insulation_id"] in ["none", "straw_woodwool"]:
+                rec_dict["insulation_id"] = "xps_100"
+                reasons.append("Added 100 mm XPS insulation lining (R=3.45 m²K/W) to curb conductive heat gain from the hot exterior.")
+            if rec_dict["glazing_id"] != "double_low_e":
+                rec_dict["glazing_id"] = "double_low_e"
+                reasons.append("Upgraded fenestration to Double Glazed Low-E Argon IGU (U=1.6 W/m²K, SHGC=0.55) to cut solar heat gain.")
+            rec_dict["orientation_deg"] = 0.0
+            reasons.append("Turned the window facade to North (0°) to avoid direct solar exposure from the east, south and west.")
+            adv["solar_absorptance_override"] = min(0.35, float(adv.get("solar_absorptance_override") or 1.0)) if adv.get("solar_absorptance_override") is not None else 0.35
+            reasons.append("Specified a white lime-wash / reflective exterior finish (α≈0.35) to reject desert solar radiation.")
+            reasons.append("Tightened air infiltration to 0.6 ACH to limit hot dusty air ingress.")
 
         rec_design = ShelterDesign(**rec_dict)
         rec_elmer = self.execute_simulation(
@@ -904,37 +1171,59 @@ class ThermalSimulationService:
         )
         rec_legacy = self.to_comparison_simulation_result(rec_elmer)
 
-        temp_diff = round(rec_legacy.temp_at_2am - cur_legacy.temp_at_2am, 1)
+        cur_cold_pt = cur_elmer.critical_points.get("coldest_indoor", {})
+        rec_cold_pt = rec_elmer.critical_points.get("coldest_indoor", {})
+        cur_warm_pt = cur_elmer.critical_points.get("warmest_indoor", {})
+        rec_warm_pt = rec_elmer.critical_points.get("warmest_indoor", {})
+
+        cold_cur = cur_elmer.min_indoor_temp_c
+        cold_rec = rec_elmer.min_indoor_temp_c
+        warm_cur = cur_elmer.max_indoor_temp_c
+        warm_rec = rec_elmer.max_indoor_temp_c
+        temp_diff = round(cold_rec - cold_cur, 2)
+        warm_diff = round(warm_rec - warm_cur, 2)
         loss_diff = round(rec_legacy.total_heat_loss_kwh - cur_legacy.total_heat_loss_kwh, 2)
         solar_diff = round(rec_legacy.total_solar_gain_kwh - cur_legacy.total_solar_gain_kwh, 2)
 
         metrics = [
             ComparisonMetric(
-                metric="Night-time Temp (2 AM)",
+                metric=f"Coldest Indoor Temp ({cur_cold_pt.get('time_label', 'critical hour')})",
                 unit="°C",
-                current_value=cur_legacy.temp_at_2am,
-                recommended_value=rec_legacy.temp_at_2am,
+                current_value=round(cold_cur, 2),
+                recommended_value=round(cold_rec, 2),
                 difference=temp_diff,
                 is_better=(temp_diff > 0 if is_cold else temp_diff < 0),
-                explanation="Elmer FEM calculated indoor air temperature at 02:00 AM.",
+                explanation=(
+                    f"Minimum outdoor - design-hour indoor air temperature from the reporting-day Elmer FEM series; "
+                    f"critical hour shifts to {rec_cold_pt.get('time_label', 'n/a')} after the retrofit."
+                ),
             ),
             ComparisonMetric(
-                metric="Total 24h Heat Loss",
+                metric=f"Warmest Indoor Temp ({cur_warm_pt.get('time_label', 'peak hour')})",
+                unit="°C",
+                current_value=round(warm_cur, 2),
+                recommended_value=round(warm_rec, 2),
+                difference=warm_diff,
+                is_better=(warm_diff > 0 if is_cold else warm_diff < 0),
+                explanation="Maximum reporting-day indoor air temperature from Elmer FEM HeatSolve.",
+            ),
+            ComparisonMetric(
+                metric="Outward Envelope Heat Loss (24 h)",
                 unit="kWh",
                 current_value=cur_legacy.total_heat_loss_kwh,
                 recommended_value=rec_legacy.total_heat_loss_kwh,
                 difference=loss_diff,
                 is_better=(loss_diff < 0),
-                explanation="Total 24-hour conductive & infiltration heat loss across the 3D FEM envelope.",
+                explanation="Time-integrated outward conductive & infiltration heat transfer over the reporting day from Elmer VTU flux surfaces.",
             ),
             ComparisonMetric(
-                metric="Passive Solar Heat Gain",
+                metric="Passive Solar Gain (24 h)",
                 unit="kWh",
                 current_value=cur_legacy.total_solar_gain_kwh,
                 recommended_value=rec_legacy.total_solar_gain_kwh,
                 difference=solar_diff,
                 is_better=(solar_diff > 0 if is_cold else solar_diff < 0),
-                explanation="Solar radiation transmitted through orientation-aligned glazing.",
+                explanation="Window-transmitted solar heat actually injected into the Elmer indoor-air body force (SHGC × facade incidence).",
             ),
             ComparisonMetric(
                 metric="Thermal Damping Ratio",
@@ -943,7 +1232,7 @@ class ThermalSimulationService:
                 recommended_value=round(rec_legacy.thermal_damping_ratio * 100, 1),
                 difference=round((rec_legacy.thermal_damping_ratio - cur_legacy.thermal_damping_ratio) * 100, 1),
                 is_better=(rec_legacy.thermal_damping_ratio >= cur_legacy.thermal_damping_ratio),
-                explanation="Attenuation of outdoor diurnal swings via FEM thermal mass.",
+                explanation="Attenuation of outdoor diurnal swings via FEM thermal mass (1 - indoor swing / outdoor swing).",
             ),
         ]
 
@@ -952,6 +1241,8 @@ class ThermalSimulationService:
             recommended_design=rec_design,
             current_result=cur_legacy,
             recommended_result=rec_legacy,
+            current_elmer_result=cur_elmer.model_dump(mode="json"),
+            recommended_elmer_result=rec_elmer.model_dump(mode="json"),
             metrics=metrics,
             architectural_reasoning=reasons,
         )
@@ -976,6 +1267,8 @@ class ThermalSimulationService:
             climate_info=climate or {},
             simulation_result=comp.current_result,
             comparison=comp,
+            elmer_result=comp.current_elmer_result,
+            recommended_elmer_result=comp.recommended_elmer_result,
             materials_summary={
                 "wall": design.wall_material_id,
                 "roof": design.roof_material_id,

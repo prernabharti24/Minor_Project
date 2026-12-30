@@ -58,8 +58,24 @@ export const SimulationPage: React.FC = () => {
       setErrorMsg('Please select a shelter climate/location in the Design Studio first.');
       return;
     }
-    if (currentDesign.length_m <= 0 || currentDesign.width_m <= 0 || currentDesign.height_m <= 0) {
-      setErrorMsg('Shelter dimensions (length, width, height) must be positive numbers.');
+    const geometryIssues: string[] = [];
+    const L = Number(currentDesign.length_m);
+    const W = Number(currentDesign.width_m);
+    const H = Number(currentDesign.height_m);
+    if (!Number.isFinite(L) || L < 1.5 || L > 30) {
+      geometryIssues.push(`Length (frontage) must be between 1.5 m and 30 m — currently ${Number.isFinite(L) ? L : 'not set'} m.`);
+    }
+    if (!Number.isFinite(W) || W < 1.5 || W > 30) {
+      geometryIssues.push(`Width (depth) must be between 1.5 m and 30 m — currently ${Number.isFinite(W) ? W : 'not set'} m.`);
+    }
+    if (!Number.isFinite(H) || H < 1.8 || H > 10) {
+      geometryIssues.push(`Ceiling height must be between 1.8 m and 10 m — currently ${Number.isFinite(H) ? H : 'not set'} m.`);
+    }
+    if (geometryIssues.length > 0) {
+      setErrorMsg(
+        `The shelter dimensions are outside the solver's allowed range. Fix them in Design (or Step 3 → Shelter Dimensions) and run Elmer again:\n` +
+          geometryIssues.map(issue => `• ${issue}`).join('\n')
+      );
       return;
     }
 
@@ -91,6 +107,8 @@ export const SimulationPage: React.FC = () => {
         runInBackground: true,
       });
       setHasCompletedRun(true);
+      // Elmer finished successfully — take the user straight to the solved results.
+      setActivePage('results');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Elmer FEM thermal simulation failed.';
       setErrorMsg(msg);
@@ -265,7 +283,7 @@ export const SimulationPage: React.FC = () => {
                   className="w-full px-3.5 py-2 rounded-xl border border-[#D5D3C5] bg-[#FAF8F2] text-sm font-semibold text-forest focus:outline-none focus:ring-2 focus:ring-forest"
                 />
                 <p className="text-[11px] text-gray-500 mt-1">
-                  Hour 2 (02:00 AM) reflects overnight minimum outdoor conditions; 14 reflects afternoon peak.
+                  Night hours (e.g. 02:00) reflect overnight minimum outdoor conditions; afternoon hours (e.g. 14:00) reflect the solar peak.
                 </p>
               </div>
             )}
@@ -403,6 +421,9 @@ export const SimulationPage: React.FC = () => {
                 <span className="font-semibold">
                   {currentDesign.length_m}m × {currentDesign.width_m}m × {currentDesign.height_m}m (Azimuth {currentDesign.orientation_deg}°)
                 </span>
+              </div>
+              <div className="text-[11px] text-gray-500 leading-relaxed">
+                Solver input range: Length and Width 1.5–30 m, Height 1.8–10 m. Change them in Design or Step 3 → Shelter Dimensions.
               </div>
               <div className="flex justify-between gap-2">
                 <span className="text-gray-500 shrink-0">Wall Assembly:</span>

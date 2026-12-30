@@ -107,6 +107,10 @@ class ComparisonResponse(BaseModel):
     recommended_design: ShelterDesign
     current_result: SimulationResult
     recommended_result: SimulationResult
+    # Complete Elmer FEM results (hourly series, 3D surface temperatures,
+    # critical points, reporting window, solver metadata) for traceability.
+    current_elmer_result: Optional[Dict[str, Any]] = None
+    recommended_elmer_result: Optional[Dict[str, Any]] = None
     metrics: List[ComparisonMetric]
     architectural_reasoning: List[str]
 
@@ -117,6 +121,8 @@ class DesignReport(BaseModel):
     climate_info: Dict[str, Any]
     simulation_result: SimulationResult
     comparison: Optional[ComparisonResponse] = None
+    elmer_result: Optional[Dict[str, Any]] = None
+    recommended_elmer_result: Optional[Dict[str, Any]] = None
     materials_summary: Dict[str, Any]
     engineering_assumptions: List[str]
     limitations: List[str]
@@ -138,8 +144,18 @@ class FloorPlanAnalysisResponse(BaseModel):
     width_m: Optional[float] = None
     pixel_length: Optional[float] = None
     pixel_width: Optional[float] = None
+    horizontal_px: Optional[float] = None
+    vertical_px: Optional[float] = None
     detected_unit: Optional[str] = None
     detected_scale: Optional[str] = None
+    dimension_source: Optional[str] = None
+    needs_review: bool = False
+    auto_estimate: Optional[Dict[str, Any]] = None
+    calibration_range_m: Optional[List[float]] = None
+    embedded_dpi: Optional[float] = None
+    scale_ratio_supported: bool = False
+    printed_dimensions: Optional[Dict[str, Any]] = None
+    ocr_available: bool = False
     confidence: float = 0.0
     message: str = ""
     annotations: List[DetectedAnnotation] = []
@@ -150,6 +166,10 @@ class FloorPlanAnalysisResponse(BaseModel):
     outer_box: Optional[Dict[str, int]] = None
     floorplan_id: Optional[str] = None
     shelter_id: Optional[str] = None
+    rooms: List[Dict[str, Any]] = []
+    layout: Optional[Dict[str, Any]] = None
+    ai: Optional[Dict[str, Any]] = None
+    ai_preview_image: Optional[str] = None
 
 
 class FloorPlanSaveRequest(BaseModel):
@@ -344,6 +364,33 @@ class WeatherFetchRequest(BaseModel):
     mode: str = "live"  # 'live' | 'historical'
     date: Optional[str] = None  # YYYY-MM-DD for historical observations
     save_to_db: bool = True
+
+
+class RoomReviewRequest(BaseModel):
+    rooms: List[Dict[str, Any]]
+    length_m: Optional[float] = None
+    width_m: Optional[float] = None
+
+
+class LayoutPlanRequest(BaseModel):
+    design: ShelterDesign
+    rooms: Optional[List[Dict[str, Any]]] = None
+    floorplan_id: Optional[str] = None
+
+
+class AnalysisRequest(BaseModel):
+    design: ShelterDesign
+    rooms: Optional[List[Dict[str, Any]]] = None
+    floorplan_id: Optional[str] = None
+    analysis_id: Optional[str] = None
+
+
+class HybridOptimizationRequest(AnalysisRequest):
+    """Phase 6: XGBoost screening + Elmer verification of the winning envelope."""
+
+    top_n: int = Field(default=8, ge=1, le=20)
+    verify: bool = Field(default=True, description="Re-simulate the highest-ranked candidate in Elmer FEM")
+
 
 
 

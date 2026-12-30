@@ -5,7 +5,6 @@ import { Footer } from './components/layout/Footer';
 import { HomePage } from './components/home/HomePage';
 import { DashboardPage } from './components/dashboard/DashboardPage';
 import { UserDashboardPage } from './components/workspace/UserDashboardPage';
-import { DesignPage } from './components/design/DesignPage';
 import { SimulationPage } from './components/simulation/SimulationPage';
 import { ResultsPage } from './components/results/ResultsPage';
 import { OnboardingWizard } from './components/onboarding/OnboardingWizard';
@@ -78,7 +77,7 @@ class PageErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundar
                   }}
                   className="px-4 py-2 rounded-xl bg-forest hover:bg-teal-dark text-white text-xs font-bold cursor-pointer"
                 >
-                  Return to Design Studio
+                  Return to Simulation
                 </button>
               )}
             </div>
@@ -109,12 +108,11 @@ export const AppContent: React.FC = () => {
       <Navbar />
 
       <main className="flex-1">
-        <PageErrorBoundary resetKey={activePage} onResetToDesign={() => setActivePage('design')}>
+        <PageErrorBoundary resetKey={activePage} onResetToDesign={() => setActivePage('simulation')}>
           {activePage === 'home' && <HomePage />}
           {activePage === 'dashboard' && <DashboardPage />}
           {activePage === 'workspace' && <UserDashboardPage />}
-          {activePage === 'design' && <DesignPage />}
-          {activePage === 'simulation' && <SimulationPage />}
+          {(activePage === 'simulation' || activePage === 'design') && <SimulationPage />}
           {activePage === 'results' && <ResultsPage />}
           {/* {activePage === 'about' && <AboutPage />} */}
         </PageErrorBoundary>

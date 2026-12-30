@@ -11,10 +11,17 @@ import type {
   CreateProjectInput,
   ThermalSimulationResult,
   ThermalSimulationStatus,
-  ElmerHealthStatus
+  ElmerHealthStatus,
+  FloorPlanRecord,
+  FloorPlanDetectedRoom,
+  SavedRoomReviewResponse,
+  LayoutPlan,
+  FullAnalysisBundle,
+  HybridOptimizationStatus,
+  HybridOptimizationResponse
 } from '../types';
 
-const API_BASE = 'http://localhost:8000/api';
+export const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
 
 // Fallback embedded datasets for client-side resilience
 export const DEFAULT_CLIMATES: Climate[] = [
@@ -390,6 +397,45 @@ export async function checkElmerHealthApi(): Promise<ElmerHealthStatus> {
   return res.json();
 }
 
+const FIELD_LABELS: Record<string, string> = {
+  length_m: 'Length',
+  width_m: 'Width',
+  height_m: 'Ceiling height',
+  orientation_deg: 'Orientation',
+  window_count: 'Window count',
+  window_width_m: 'Window width',
+  window_height_m: 'Window height',
+  wall_thickness_m: 'Wall thickness override',
+  roof_thickness_m: 'Roof thickness override',
+  insulation_thickness_m: 'Insulation thickness override',
+  steady_state_hour: 'Design evaluation hour',
+  time_step_sec: 'Time step',
+  duration_hours: 'Duration',
+  initial_temp_c: 'Initial temperature',
+};
+
+function formatValidationDetail(detail: unknown, fallback: string): string {
+  if (typeof detail === 'string' && detail.trim()) return detail;
+  if (Array.isArray(detail) && detail.length > 0) {
+    const lines = detail.map((item: any) => {
+      const loc: unknown[] = Array.isArray(item?.loc) ? item.loc : [];
+      const field = [...loc].reverse().find(seg => typeof seg === 'string' && seg !== 'body') as string | undefined;
+      const label = (field && FIELD_LABELS[field]) || field || 'Input';
+      const msg = String(item?.msg || 'is invalid');
+      const input = item?.input;
+      const got = input !== undefined && input !== null && typeof input !== 'object' ? ` (got ${input})` : '';
+      return `${label}: ${msg}${got}.`;
+    });
+    return `${fallback}\n${lines.map(line => `• ${line}`).join('\n')}`;
+  }
+  if (detail && typeof detail === 'object') {
+    const obj = detail as Record<string, unknown>;
+    if (typeof obj.message === 'string') return obj.message;
+    return JSON.stringify(obj);
+  }
+  return fallback;
+}
+
 export async function runThermalSimulationApi(params: {
   design: ShelterDesign;
   simulationType: 'steady_state' | 'transient';
@@ -422,7 +468,7 @@ export async function runThermalSimulationApi(params: {
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({}));
     const detail = errBody?.detail;
-    const msg = typeof detail === 'object' ? (detail.message || JSON.stringify(detail)) : (detail || `Elmer FEM simulation failed (${res.status}).`);
+    const msg = formatValidationDetail(detail, `Elmer FEM simulation failed (${res.status}).`);
     const err: any = new Error(msg);
     err.code = typeof detail === 'object' ? detail.error_code : 'ELMER_ERROR';
     err.detail = detail;
@@ -483,21 +529,31 @@ export async function fetchTemperatureGraphApi(hourlyData: any[]): Promise<strin
   return URL.createObjectURL(blob);
 }
 
+export type FloorPlanReferenceSide = 'frontage' | 'depth' | 'longer' | 'shorter';
+
 export async function analyzeFloorPlanApi(
   file: File,
   referenceLengthM?: number,
   referencePixelSpan?: number,
   scaleRatio?: string,
   ceilingHeightM?: number,
-  shelterId?: string
+  shelterId?: string,
+  aiMode?: 'auto' | 'cv' | 'off' | 'qwen',
+  referenceSide?: FloorPlanReferenceSide
 ): Promise<FloorPlanAnalysisResponse> {
   const formData = new FormData();
   formData.append("file", file);
+  if (aiMode) {
+    formData.append("ai_mode", aiMode);
+  }
   if (referenceLengthM !== undefined && referenceLengthM !== null) {
     formData.append("reference_length_m", referenceLengthM.toString());
   }
   if (referencePixelSpan !== undefined && referencePixelSpan !== null) {
     formData.append("reference_pixel_span", referencePixelSpan.toString());
+  }
+  if (referenceSide) {
+    formData.append("reference_side", referenceSide);
   }
   if (scaleRatio) {
     formData.append("scale_ratio", scaleRatio);
@@ -887,4 +943,168 @@ export async function uploadEpwWeatherApi(
     throw new Error(err.detail || 'Failed to parse EnergyPlus EPW file');
   }
   return res.json();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PHASE 1-5: ROOM REVIEW, SUN/ZONING/MATERIALS PLANNING, FULL ANALYSIS & PDF
+// ─────────────────────────────────────────────────────────────────────────────
+
+function _apiErrorMessage(detail: any, fallback: string): string {
+  if (!detail) return fallback;
+  if (typeof detail === 'string') return detail;
+  if (typeof detail === 'object') {
+    if (typeof detail.message === 'string' && detail.message) return detail.message;
+    if (typeof detail.detail === 'string') return detail.detail;
+    try {
+      return JSON.stringify(detail);
+    } catch {
+      return fallback;
+    }
+  }
+  return fallback;
+}
+
+async function _throwApiError(res: Response, fallback: string): Promise<never> {
+  const body = await res.json().catch(() => ({}));
+  const detail = body?.detail;
+  const err: any = new Error(_apiErrorMessage(detail, `${fallback} (${res.status})`));
+  err.status = res.status;
+  err.detail = detail;
+  err.code = typeof detail === 'object' ? detail?.error_code : undefined;
+  throw err;
+}
+
+export interface FloorPlanDetail extends FloorPlanRecord {
+  layout?: Record<string, any> | null;
+  rooms?: FloorPlanDetectedRoom[];
+  ai?: Record<string, any> | null;
+  understanding?: Record<string, any> | null;
+}
+
+export async function fetchFloorplanApi(floorplanId: string): Promise<FloorPlanDetail> {
+  const res = await fetch(`${API_BASE}/floorplans/${encodeURIComponent(floorplanId)}`, {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) await _throwApiError(res, 'Failed to load floor plan');
+  return res.json();
+}
+
+export async function saveFloorplanRoomsApi(
+  floorplanId: string,
+  rooms: FloorPlanDetectedRoom[],
+  lengthM?: number,
+  widthM?: number
+): Promise<SavedRoomReviewResponse> {
+  const res = await fetch(`${API_BASE}/floorplan/${encodeURIComponent(floorplanId)}/rooms`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({
+      rooms,
+      length_m: lengthM,
+      width_m: widthM,
+    }),
+  });
+  if (!res.ok) await _throwApiError(res, 'Failed to save reviewed rooms');
+  return res.json();
+}
+
+export async function fetchLayoutPlanApi(payload: {
+  design: ShelterDesign;
+  rooms?: FloorPlanDetectedRoom[] | null;
+  floorplanId?: string | null;
+}): Promise<LayoutPlan> {
+  const res = await fetch(`${API_BASE}/layout/plan`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({
+      design: payload.design,
+      rooms: payload.rooms ?? undefined,
+      floorplan_id: payload.floorplanId ?? undefined,
+    }),
+  });
+  if (!res.ok) await _throwApiError(res, 'Layout planning failed');
+  return res.json();
+}
+
+export async function runFullAnalysisApi(payload: {
+  design: ShelterDesign;
+  rooms?: FloorPlanDetectedRoom[] | null;
+  floorplanId?: string | null;
+}): Promise<FullAnalysisBundle> {
+  const res = await fetch(`${API_BASE}/analysis/run`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({
+      design: payload.design,
+      rooms: payload.rooms ?? undefined,
+      floorplan_id: payload.floorplanId ?? undefined,
+    }),
+  });
+  if (!res.ok) await _throwApiError(res, 'Full Elmer analysis failed');
+  return res.json();
+}
+
+export async function fetchHybridOptimizationStatusApi(): Promise<HybridOptimizationStatus> {
+  const res = await fetch(`${API_BASE}/analysis/optimize/status`, {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) await _throwApiError(res, 'Could not load hybrid optimizer status');
+  return res.json();
+}
+
+export async function runHybridOptimizationApi(payload: {
+  design: ShelterDesign;
+  rooms?: FloorPlanDetectedRoom[] | null;
+  floorplanId?: string | null;
+  topN?: number;
+  verify?: boolean;
+}): Promise<HybridOptimizationResponse> {
+  const res = await fetch(`${API_BASE}/analysis/optimize`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({
+      design: payload.design,
+      rooms: payload.rooms ?? undefined,
+      floorplan_id: payload.floorplanId ?? undefined,
+      top_n: payload.topN ?? 8,
+      verify: payload.verify ?? true,
+    }),
+  });
+  if (!res.ok) await _throwApiError(res, 'Phase 6 hybrid optimization failed');
+  return res.json();
+}
+
+export async function downloadAnalysisReportPdfApi(payload: {
+  design: ShelterDesign;
+  rooms?: FloorPlanDetectedRoom[] | null;
+  floorplanId?: string | null;
+  analysisId?: string | null;
+}): Promise<{ blob: Blob; filename: string }> {
+  const res = await fetch(`${API_BASE}/analysis/report.pdf`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({
+      design: payload.design,
+      rooms: payload.rooms ?? undefined,
+      floorplan_id: payload.floorplanId ?? undefined,
+      analysis_id: payload.analysisId ?? undefined,
+    }),
+  });
+  if (!res.ok) await _throwApiError(res, '6-page PDF report generation failed');
+  const disposition = res.headers.get('Content-Disposition') || '';
+  const match = /filename\*?=(?:UTF-8''|")?([^";]+)/i.exec(disposition);
+  const filename = match ? decodeURIComponent(match[1].replace(/"/g, '')) : `AASHRAY_Report_${payload.design.id}.pdf`;
+  const blob = await res.blob();
+  return { blob, filename };
+}
+
+export function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
 }

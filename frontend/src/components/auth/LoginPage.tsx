@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { useShelter } from '../../context/ShelterContext';
+import { API_BASE } from '../../services/api';
 import {
   Mail,
   Lock,
@@ -35,8 +36,6 @@ interface FieldError {
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
-
-const API_BASE = 'http://localhost:8000/api';
 
 function isValidEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
@@ -114,7 +113,7 @@ interface LoginFormProps {
 }
 
 const LoginForm: React.FC<LoginFormProps> = ({ onSwitchToSignup }) => {
-  const { setActivePage, login } = useShelter();
+  const { setActivePage, login, resumeDesignAfterLogin } = useShelter();
   const [fields, setFields] = useState<LoginFields>({ email: '', password: '', rememberMe: false });
   const [showPassword, setShowPassword] = useState(false);
   const [errors, setErrors] = useState<FieldError>({});
@@ -155,10 +154,21 @@ const LoginForm: React.FC<LoginFormProps> = ({ onSwitchToSignup }) => {
         } else if (data?.token) {
           if (fields.rememberMe) localStorage.setItem('aashray_token', data.token);
           else sessionStorage.setItem('aashray_token', data.token);
-          setActivePage('workspace');
         }
-        setNotice({ type: 'success', message: 'Welcome back, Architect! Redirecting to your Personal Workspace…' });
-        setTimeout(() => setActivePage('workspace'), 600);
+        // If the user came here from "Start Design", continue straight into
+        // the design wizard instead of stopping at the workspace.
+        const resumeDesign = resumeDesignAfterLogin();
+        setNotice({
+          type: 'success',
+          message: resumeDesign
+            ? 'Welcome back, Architect! Continuing to your shelter design…'
+            : 'Welcome back, Architect! Redirecting to your Personal Workspace…',
+        });
+        if (resumeDesign) {
+          setActivePage('workspace');
+        } else {
+          setTimeout(() => setActivePage('workspace'), 600);
+        }
       } else {
         const err = await res.json().catch(() => ({}));
         setNotice({
@@ -533,7 +543,7 @@ const SignupForm: React.FC<SignupFormProps> = ({ onSwitchToLogin }) => {
 // ─── Main LoginPage ───────────────────────────────────────────────────────────
 
 export const LoginPage: React.FC = () => {
-  const { setActivePage } = useShelter();
+  const { setActivePage, pendingDesignStart, cancelDesignIntent } = useShelter();
   const [activeTab, setActiveTab] = useState<TabType>('login');
 
   return (
@@ -546,7 +556,10 @@ export const LoginPage: React.FC = () => {
       {/* ── Floating Home Button (top-left) ─────────────────────────── */}
       <button
         id="floating-home-btn"
-        onClick={() => setActivePage('home')}
+        onClick={() => {
+          cancelDesignIntent();
+          setActivePage('home');
+        }}
         title="Back to Homepage"
         aria-label="Back to Homepage"
         className="
@@ -646,6 +659,19 @@ export const LoginPage: React.FC = () => {
             {/* Orange accent underline */}
             <div className="mx-auto mt-3 w-14 h-0.5 rounded-full bg-[#F36B21]" />
           </div>
+
+          {pendingDesignStart && (
+            <div
+              role="status"
+              className="mb-5 rounded-xl border border-[#C8DFC3] bg-[#EAF2E8] px-4 py-3 text-xs font-semibold text-[#075C55] flex items-start gap-2"
+            >
+              <CheckCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                Please log in or create an account to start designing your shelter. You'll continue
+                straight to the design steps after signing in.
+              </span>
+            </div>
+          )}
 
           {/* ── Tabs ─────────────────────────────────── */}
           <div

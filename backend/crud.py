@@ -246,7 +246,8 @@ def delete_material(db: Session, mat_id: str) -> bool:
 # ==========================================
 
 def shelter_model_to_schema(model: ShelterModel) -> ShelterDesign:
-    adv = model.advanced_settings or {}
+    raw_adv = model.advanced_settings or {}
+    adv = {k: v for k, v in raw_adv.items() if v is not None} if isinstance(raw_adv, dict) else {}
     return ShelterDesign(
         id=model.id,
         name=model.name,
@@ -796,7 +797,8 @@ def create_floorplan(db: Session, data: Dict[str, Any]) -> FloorPlanModel:
         user_corrected_width_m=data.get("user_corrected_width_m"),
         user_corrected_height_m=data.get("user_corrected_height_m"),
         scale_ratio=data.get("scale_ratio"),
-        reference_measurement_m=data.get("reference_measurement_m")
+        reference_measurement_m=data.get("reference_measurement_m"),
+        layout_json=data.get("layout_json"),
     )
     db.add(fp)
     db.commit()

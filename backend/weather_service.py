@@ -397,7 +397,7 @@ def fetch_real_weather(
     try:
         req = urllib.request.Request(
             api_url,
-            headers={"User-Agent": "AASHRAY-Thermal-Engine/2.0 (DRDO SIH26051)"},
+            headers={"User-Agent": "AASHRAY-Thermal-Engine/2.0 "},
         )
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
             if resp.status != 200:

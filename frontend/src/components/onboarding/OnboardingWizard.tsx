@@ -5,6 +5,7 @@ import {
   ArrowRight,
   ArrowLeft,
   X,
+  Eye,
   Sparkles,
   Search,
   Crosshair,
@@ -26,6 +27,8 @@ import {
 } from 'lucide-react';
 import { analyzeFloorPlanApi, saveFloorPlanMeasurementsApi } from '../../services/api';
 import type { FloorPlanAnalysisResponse } from '../../types';
+import { FloorPlanAIPanel } from './FloorPlanAIPanel';
+import { RoomReviewEditor } from './RoomReviewEditor';
 import {
   SEARCHABLE_CITIES,
   searchLocations,
@@ -43,7 +46,10 @@ export const OnboardingWizard: React.FC = () => {
     setActivePage,
     climates,
     addCustomClimate,
-    runComparison
+    refreshLayoutPlan,
+    reviewedRooms,
+    setReviewedRooms,
+    clearAnalysis
   } = useShelter();
 
   // Search & Geolocation States
@@ -65,10 +71,12 @@ export const OnboardingWizard: React.FC = () => {
   const [customMaterials, setCustomMaterials] = useState<string[]>([]);
   const [customInput, setCustomInput] = useState<string>('');
   const [analysisResult, setAnalysisResult] = useState<{
-    compatibilityScore: number;
     title: string;
+    badge: string;
     description: string;
+    principle?: string;
     suggestions: string[];
+    recommended: Array<{ label: string; name: string; detail?: string }>;
   } | null>(null);
 
   const [step, setStep] = useState<number>(1);
@@ -82,8 +90,12 @@ export const OnboardingWizard: React.FC = () => {
   const [isDragOver, setIsDragOver] = useState<boolean>(false);
   const [isCalibrating, setIsCalibrating] = useState<boolean>(false);
   const [calibrationRefM, setCalibrationRefM] = useState<string>('');
+  const [calibrationSide, setCalibrationSide] = useState<'frontage' | 'depth'>('frontage');
   const [calibrationScale, setCalibrationScale] = useState<string>('1:100');
+  const [showRecalibrationForm, setShowRecalibrationForm] = useState<boolean>(false);
   const [dimensionsApplied, setDimensionsApplied] = useState<boolean>(false);
+  const [showAiPreview, setShowAiPreview] = useState<boolean>(false);
+  const [floorPlanAiMode, setFloorPlanAiMode] = useState<'auto' | 'cv' | 'off'>('auto');
 
   // Handle Search Input with Debounce
   useEffect(() => {
@@ -105,6 +117,14 @@ export const OnboardingWizard: React.FC = () => {
 
     return () => clearTimeout(timer);
   }, [searchQuery]);
+
+  // Step 2 is fixed to Community Shelter for AASHRAY.
+  useEffect(() => {
+    if (isOnboardingOpen && currentDesign.shelter_type !== 'Community Shelter') {
+      updateDesign({ shelter_type: 'Community Shelter' });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOnboardingOpen]);
 
   if (!isOnboardingOpen) return null;
 
@@ -227,15 +247,7 @@ export const OnboardingWizard: React.FC = () => {
     }
   ];
 
-  // Steps 2 & 5 configurations
-  const shelterTypes = [
-    { id: 'Community Shelter', name: 'Community Shelter', icon: '🏛️', desc: 'Public or defensive gathering hall with moderate occupancy' },
-    { id: 'Worker / Army Barrack', name: 'Worker / Army Barrack', icon: '⛺', desc: 'Durable modular accommodation for border or field workforce' },
-    { id: 'Transit / Bus Shelter', name: 'Transit / Bus Shelter', icon: '🚏', desc: 'Semi-open passenger waiting enclosure with wind protection' },
-    { id: 'High-Altitude Residence', name: 'High-Altitude Residence', icon: '🏡', desc: 'Insulated living unit with continuous heating priority' },
-    { id: 'Custom Architecture', name: 'Custom Architecture', icon: '📐', desc: 'Flexible modular geometric enclosure' }
-  ];
-
+  // Step 5 configuration
   const orientationOptions = [
     { deg: 180, label: 'South (180°)', desc: 'Optimal for cold climates (Maximum Winter Solar Trap)', badge: 'Recommended for Ladakh' },
     { deg: 90, label: 'East (90°)', desc: 'Morning sun capture, quick warming after cold nights', badge: 'Morning Sunlight' },
@@ -291,7 +303,7 @@ export const OnboardingWizard: React.FC = () => {
     setCustomMaterials(prev => prev.filter(m => m !== mat));
   };
 
-  // Analyze Materials Action
+  // Analyze Materials Action — real backend climate-responsive material strategy (Phase 4)
   const handleAnalyzeMaterials = async () => {
     if (selectedWallMaterials.length === 0 && selectedRoofMaterials.length === 0 && customMaterials.length === 0) {
       alert("Please select or enter at least one material to analyze.");
@@ -302,54 +314,52 @@ export const OnboardingWizard: React.FC = () => {
     setAnalysisResult(null);
 
     try {
-      // Run comparison engine
-      await runComparison();
+      const plan = await refreshLayoutPlan({ rooms: reviewedRooms });
+      if (!plan) {
+        throw new Error('Material strategy is unavailable. Check the backend connection and climate data.');
+      }
+      const ms = plan.material_strategy;
+      const climateLabel = plan.climate_profile?.label || ms.strategy_name || 'Climate';
+      const rec = ms.recommended || {};
+      const recommended = (['wall', 'roof', 'insulation', 'glazing'] as const)
+        .filter(k => rec[k])
+        .map(k => {
+          const m = rec[k];
+          const nums: string[] = [];
+          if (m.thickness_m != null) nums.push(`${Math.round(Number(m.thickness_m) * 1000)} mm`);
+          if (m.conductivity_w_mk != null) nums.push(`k = ${Number(m.conductivity_w_mk).toFixed(2)} W/m·K`);
+          if (m.r_value_m2k_w != null) nums.push(`R = ${Number(m.r_value_m2k_w).toFixed(2)} m²K/W`);
+          if (m.u_value_w_m2k != null) nums.push(`U = ${Number(m.u_value_w_m2k).toFixed(2)} W/m²K`);
+          if (m.shgc != null) nums.push(`SHGC = ${Number(m.shgc).toFixed(2)}`);
+          if (m.areal_heat_capacity_kj_m2k != null) {
+            nums.push(`areal heat capacity = ${m.areal_heat_capacity_kj_m2k} kJ/m²K`);
+          }
+          return {
+            label: k.charAt(0).toUpperCase() + k.slice(1),
+            name: m.name || m.material_id,
+            detail: nums.join(' · '),
+          };
+        });
 
-      const activeLoc = currentDesign.location_id;
-      const isCold = ['ladakh', 'dras', 'shillong'].includes(activeLoc);
-
-      let score = 88;
-      const suggestions: string[] = [];
-
-      if (isCold) {
-        if (selectedWallMaterials.includes('adobe_mud') || selectedWallMaterials.includes('local_stone')) {
-          score += 6;
-          suggestions.push("Earthen mud and stone provide superior thermal lag (10-12 hours) buffering cold night drops.");
-        } else {
-          suggestions.push("Upgrade primary wall core to Adobe / Rammed Earth (300mm) to eliminate rapid nighttime cooling.");
-        }
-
-        if (selectedRoofMaterials.includes('mud_straw_timber') || selectedRoofMaterials.includes('thatch_bamboo')) {
-          suggestions.push("Natural timber and thatch rafter deck provides built-in thermal resistance.");
-        } else {
-          suggestions.push("Uninsulated concrete/metal roof causes over 45% of total conductive heat loss. Adding 50mm bio-insulation recommended.");
-        }
-
-        if (customMaterials.length > 0) {
-          suggestions.push(`Custom material (${customMaterials.join(', ')}) incorporated into non-structural thermal envelope.`);
-        }
-      } else {
-        score = 92;
-        suggestions.push("Selected materials provide high thermal mass suitable for dampening daytime peak solar heat waves.");
+      const suggestions: string[] = [...(ms.actions || [])];
+      if (customMaterials.length > 0) {
+        suggestions.push(
+          `Custom materials noted (${customMaterials.join(', ')}): verify their thermophysical properties against the materials database before they are used in Elmer.`
+        );
       }
 
       setAnalysisResult({
-        compatibilityScore: score,
-        title: isCold ? "Cold Climate Microclimate Analysis" : "Climate Suitability Analysis",
-        description: `Analysis completed for ${activeClimate.name.split(' (')[0]}.`,
-        suggestions
+        title: `${climateLabel} — Material Strategy`,
+        badge: `${ms.strategy} · α ${Number(ms.solar_absorptance).toFixed(2)} · ${Number(ms.infiltration_rate_ach).toFixed(1)} ACH`,
+        description: ms.summary || '',
+        principle: ms.principle,
+        suggestions,
+        recommended,
       });
     } catch (e) {
-      console.warn("Analysis ran with client fallback", e);
-      setAnalysisResult({
-        compatibilityScore: 85,
-        title: "Material Compatibility Summary",
-        description: `Analysis completed for ${activeClimate.name.split(' (')[0]}.`,
-        suggestions: [
-          "High thermal mass materials selected will stabilize indoor temperatures.",
-          "Add 50mm compressed bio-insulation on the roof deck to eliminate thermal bridging."
-        ]
-      });
+      console.warn('Material strategy analysis failed', e);
+      setAnalysisResult(null);
+      alert(e instanceof Error ? e.message : 'Material strategy analysis failed.');
     } finally {
       setIsAnalyzing(false);
     }
@@ -438,24 +448,47 @@ export const OnboardingWizard: React.FC = () => {
     );
   };
 
+  const hasDetectedDimensions = Boolean(
+    floorPlanAnalysis?.has_dimensions &&
+    floorPlanAnalysis.length_m &&
+    floorPlanAnalysis.width_m
+  );
+
   const handleFinish = () => {
     setIsOnboardingOpen(false);
     setStep(1);
-    setActivePage('design');
+    // The standalone Design Studio page is gone — go straight to simulation.
+    setActivePage('simulation');
   };
 
-  const handleProcessFile = async (file: File, refM?: number, scale?: string) => {
+  const handleNextStep = () => {
+    if (step === 2) {
+      updateDesign({ shelter_type: 'Community Shelter' });
+    }
+    if (step === 3 && hasDetectedDimensions) {
+      // Make sure the model-detected dimensions are applied to the design.
+      handleApplyDimensions();
+    }
+    setStep(s => Math.min(5, s + 1));
+  };
+
+  const handleProcessFile = async (
+    file: File,
+    refM?: number,
+    scale?: string,
+    refSide?: 'frontage' | 'depth'
+  ): Promise<FloorPlanAnalysisResponse | null> => {
     const validExtensions = ['.png', '.jpg', '.jpeg', '.pdf'];
     const hasValidExt = validExtensions.some(ext => file.name.toLowerCase().endsWith(ext));
     if (!hasValidExt) {
       setAnalysisError('Unsupported file type. Please upload a PNG, JPG, JPEG, or PDF floor plan.');
-      return;
+      return null;
     }
 
     setUploadedFile(file);
     setIsAnalyzing(true);
     setAnalysisError(null);
-    setDimensionsApplied(false);
+    setShowAiPreview(false);
 
     try {
       const result = await analyzeFloorPlanApi(
@@ -464,25 +497,33 @@ export const OnboardingWizard: React.FC = () => {
         undefined,
         scale,
         undefined,
-        currentDesign?.id
+        currentDesign?.id,
+        floorPlanAiMode,
+        refSide
       );
       setFloorPlanAnalysis(result);
+      setReviewedRooms(result.rooms && result.rooms.length > 0 ? result.rooms : null);
+      clearAnalysis();
       if (result.has_dimensions && result.length_m && result.width_m) {
-        // Automatically populate existing Length and Width fields
+        // Automatically populate existing Length and Width fields. An
+        // auto_estimate is filled in but still needs explicit confirmation.
         updateDesign({
           length_m: result.length_m,
           width_m: result.width_m,
           floorplan_id: result.floorplan_id
         });
-        setDimensionsApplied(true);
+        setDimensionsApplied(result.dimension_source !== 'auto_estimate' && !result.needs_review);
       } else if (result.floorplan_id) {
         updateDesign({
           floorplan_id: result.floorplan_id
         });
+        setDimensionsApplied(false);
       }
+      return result;
     } catch (err: any) {
       console.error('Floor plan analysis error:', err);
       setAnalysisError(err.message || 'Failed to analyze floor plan. Please verify the file and try again.');
+      return null;
     } finally {
       setIsAnalyzing(false);
     }
@@ -519,7 +560,12 @@ export const OnboardingWizard: React.FC = () => {
     setFloorPlanAnalysis(null);
     setAnalysisError(null);
     setDimensionsApplied(false);
+    setShowAiPreview(false);
+    setShowRecalibrationForm(false);
     setCalibrationRefM('');
+    setCalibrationSide('frontage');
+    setReviewedRooms(null);
+    clearAnalysis();
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
@@ -528,13 +574,45 @@ export const OnboardingWizard: React.FC = () => {
   const handleCalibrate = async () => {
     if (!uploadedFile) return;
     const refM = parseFloat(calibrationRefM);
-    if (!refM || refM <= 0) {
-      setAnalysisError('Please enter a valid positive reference measurement in meters (e.g. 6.0).');
+    if (!Number.isFinite(refM) || refM < 1.5 || refM > 30) {
+      // Reject out-of-range overrides without touching the existing calibration.
+      setAnalysisError(
+        'Reference measurement must be between 1.5 m and 30 m. Your previous calibration was kept unchanged.'
+      );
       return;
     }
     setIsCalibrating(true);
     try {
-      await handleProcessFile(uploadedFile, refM, calibrationScale || undefined);
+      // Reference length applies to the side the user actually measured
+      // (frontage = left-right span, depth = top-bottom span). Close the form
+      // only on success so an error keeps the current calibration and inputs.
+      const result = await handleProcessFile(uploadedFile, refM, undefined, calibrationSide);
+      if (result) {
+        setShowRecalibrationForm(false);
+        setCalibrationRefM('');
+      }
+    } finally {
+      setIsCalibrating(false);
+    }
+  };
+
+  const handleCalibrateByScale = async () => {
+    if (!uploadedFile) return;
+    setIsCalibrating(true);
+    try {
+      const result = await handleProcessFile(uploadedFile, undefined, calibrationScale || undefined);
+      if (result) setShowRecalibrationForm(false);
+    } finally {
+      setIsCalibrating(false);
+    }
+  };
+
+  const handleResetToAutoDetection = async () => {
+    if (!uploadedFile) return;
+    setIsCalibrating(true);
+    try {
+      const result = await handleProcessFile(uploadedFile);
+      if (result) setShowRecalibrationForm(false);
     } finally {
       setIsCalibrating(false);
     }
@@ -557,6 +635,199 @@ export const OnboardingWizard: React.FC = () => {
       }
     }
   };
+
+  // Calibration controls shared by the "needs calibration" panel and the
+  // "recalibrate / override" form shown after automatic calibration.
+  const renderCalibrationForm = () => {
+    if (!floorPlanAnalysis) return null;
+    const horizontalSpan = Math.round(floorPlanAnalysis.horizontal_px ?? floorPlanAnalysis.pixel_length ?? 0);
+    const verticalSpan = Math.round(floorPlanAnalysis.vertical_px ?? floorPlanAnalysis.pixel_width ?? 0);
+    const scaleSupported = Boolean(floorPlanAnalysis.scale_ratio_supported);
+    const isPdf = (uploadedFile?.name || '').toLowerCase().endsWith('.pdf');
+    const isOverriding = Boolean(floorPlanAnalysis.has_dimensions);
+    const isAutoEstimate = floorPlanAnalysis.dimension_source === 'auto_estimate' || Boolean(floorPlanAnalysis.needs_review);
+    const canReDetect = ['reference', 'scale_ratio'].includes(floorPlanAnalysis.dimension_source || '');
+
+    return (
+      <div className="space-y-3">
+        {/* 1. Known side reference measurement */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-amber-900/90 flex items-center gap-1">
+              <Ruler className="w-3 h-3" />
+              {isAutoEstimate
+                ? 'Replace auto-estimate with a known side length'
+                : isOverriding
+                  ? 'Override with a known side length'
+                  : 'Calibrate with one known side length'}
+            </span>
+            <span className="text-[10px] text-amber-800/80">
+              {isAutoEstimate
+                ? 'Replaces the estimated dimensions'
+                : isOverriding
+                  ? 'Replaces the automatically detected dimensions'
+                  : 'Use a side you measured on site (1.5–30 m)'}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+            <div className="sm:col-span-5">
+              <label className="block text-[10px] font-bold text-amber-900/80 mb-1">
+                Which side did you measure?
+              </label>
+              <div className="grid grid-cols-2 gap-1 bg-white rounded-lg border border-amber-300 p-1">
+                <button
+                  type="button"
+                  onClick={() => setCalibrationSide('frontage')}
+                  aria-pressed={calibrationSide === 'frontage'}
+                  title="Horizontal side, left to right (maps to Length)"
+                  className={`px-2 py-1 rounded-md text-[10px] font-bold transition-colors ${
+                    calibrationSide === 'frontage'
+                      ? 'bg-forest text-white shadow-xs'
+                      : 'text-forest hover:bg-mint/40'
+                  }`}
+                >
+                  Frontage · {horizontalSpan} px
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCalibrationSide('depth')}
+                  aria-pressed={calibrationSide === 'depth'}
+                  title="Vertical side, top to bottom (maps to Width)"
+                  className={`px-2 py-1 rounded-md text-[10px] font-bold transition-colors ${
+                    calibrationSide === 'depth'
+                      ? 'bg-forest text-white shadow-xs'
+                      : 'text-forest hover:bg-mint/40'
+                  }`}
+                >
+                  Depth · {verticalSpan} px
+                </button>
+              </div>
+            </div>
+            <div className="sm:col-span-4">
+              <label
+                htmlFor="calibration-ref-m"
+                className="block text-[10px] font-bold text-amber-900/80 mb-1"
+              >
+                {calibrationSide === 'frontage'
+                  ? 'Known frontage left → right (m)'
+                  : 'Known depth top → bottom (m)'}
+              </label>
+              <input
+                id="calibration-ref-m"
+                type="number"
+                step="0.1"
+                min="1.5"
+                max="30"
+                placeholder="e.g. 9.0 (1.5–30 m)"
+                value={calibrationRefM}
+                onChange={e => setCalibrationRefM(e.target.value)}
+                className="w-full text-xs font-bold text-forest bg-white border border-amber-300 rounded-lg px-2.5 py-1.5 focus:ring-1 focus:ring-forest outline-none"
+              />
+            </div>
+            <div className="sm:col-span-3">
+              <button
+                type="button"
+                onClick={handleCalibrate}
+                disabled={isCalibrating || isAnalyzing || !calibrationRefM}
+                className="w-full px-3 py-1.5 rounded-lg bg-forest hover:bg-teal-dark text-white font-bold text-xs flex items-center justify-center space-x-1 shadow-xs disabled:opacity-50 transition-all"
+              >
+                {isCalibrating ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Ruler className="w-3.5 h-3.5" />
+                )}
+                <span>{isOverriding ? 'Apply Override' : 'Calibrate'}</span>
+              </button>
+            </div>
+          </div>
+          <p className="text-[10px] leading-relaxed text-amber-800/80">
+            {calibrationSide === 'frontage'
+              ? `Frontage = ${horizontalSpan} px across the detected outline (left → right); this becomes Length, and Width is derived in proportion.`
+              : `Depth = ${verticalSpan} px across the detected outline (top → bottom); this becomes Width, and Length is derived in proportion.`}
+            {' '}Allowed range: 1.5–30 m; out-of-range values are rejected and the current calibration stays unchanged.
+          </p>
+        </div>
+
+        {/* 2. Drawing scale - only possible when the file has a known physical DPI */}
+        {scaleSupported ? (
+          <div className="space-y-1.5 pt-2 border-t border-amber-200/70">
+            <label className="block text-[10px] font-bold uppercase tracking-wider text-amber-900/90">
+              Or use the drawing scale{' '}
+              {isPdf
+                ? '(PDF rendered at 144 DPI)'
+                : `(${Math.round(floorPlanAnalysis.embedded_dpi || 0)} DPI scan)`}
+            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+              <div className="sm:col-span-5">
+                <select
+                  value={calibrationScale}
+                  onChange={e => setCalibrationScale(e.target.value)}
+                  aria-label="Drawing scale"
+                  className="w-full text-xs font-bold text-forest bg-white border border-amber-300 rounded-lg px-2 py-1.5 focus:ring-1 focus:ring-forest outline-none"
+                >
+                  <option value="1:50">1:50</option>
+                  <option value="1:100">1:100</option>
+                  <option value="1:200">1:200</option>
+                  <option value="1:500">1:500</option>
+                </select>
+              </div>
+              <div className="sm:col-span-4">
+                <button
+                  type="button"
+                  onClick={handleCalibrateByScale}
+                  disabled={isCalibrating || isAnalyzing}
+                  className="w-full px-3 py-1.5 rounded-lg border border-forest/30 bg-white hover:bg-mint/30 text-forest font-bold text-xs flex items-center justify-center space-x-1 disabled:opacity-50 transition-colors"
+                >
+                  {isCalibrating ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Ruler className="w-3.5 h-3.5" />
+                  )}
+                  <span>Use Scale</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <p className="text-[10px] leading-relaxed text-amber-800/80 pt-2 border-t border-amber-200/70">
+            Drawing-scale mode is unavailable for this image: PNG/JPG plans only support a scale when they
+            carry a print-resolution (≥ 150 DPI) tag
+            {floorPlanAnalysis.embedded_dpi ? ` — this file has ${Math.round(floorPlanAnalysis.embedded_dpi)} DPI` : ' — this image has no DPI metadata'}.
+            Upload a PDF or a ≥ 150-DPI scan to use 1:50 / 1:100, or enter a known side length above.
+          </p>
+        )}
+
+        {isOverriding && canReDetect && (
+          <div className="pt-1">
+            <button
+              type="button"
+              onClick={handleResetToAutoDetection}
+              disabled={isCalibrating || isAnalyzing}
+              className="text-[10px] font-bold text-forest underline underline-offset-2 hover:text-teal-dark disabled:opacity-50"
+            >
+              Re-detect automatically (ignore my override)
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const dimensionSourceLabel = (() => {
+    switch (floorPlanAnalysis?.dimension_source) {
+      case 'printed_labels':
+        return 'Read from printed plan labels';
+      case 'scale_ratio':
+        return 'Derived from drawing scale';
+      case 'reference':
+        return 'Calibrated from your reference';
+      case 'auto_estimate':
+        return 'Auto-estimated from plan shape (needs review)';
+      default:
+        return 'Detected from plan';
+    }
+  })();
+  const printedConflict = floorPlanAnalysis?.printed_dimensions?.conflict || null;
 
   return (
     <div className="fixed inset-0 z-50 overflow-y-auto bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
@@ -611,8 +882,8 @@ export const OnboardingWizard: React.FC = () => {
                 </h2>
                 <p className="text-xs sm:text-sm text-white/80 font-normal mt-1 max-w-xl leading-relaxed">
                   {step === 1 && "Choose a location or enter your own. We'll analyze the climate and recommend an optimal design for your area."}
-                  {step === 2 && "Select the functional typological category for your shelter envelope."}
-                  {step === 3 && "Specify the external length, width, and ceiling height in meters."}
+                  {step === 2 && "Community Shelter is the selected shelter type."}
+                  {step === 3 && "Upload your floor plan — the model detects the shelter's length and width automatically."}
                   {step === 4 && "Tell us what materials are available to you. We'll analyze them and suggest additional materials for your climate."}
                   {step === 5 && "Orient the primary facade and windows to maximize passive solar gains."}
                 </p>
@@ -878,34 +1149,22 @@ export const OnboardingWizard: React.FC = () => {
           {step === 2 && (
             <div className="space-y-4">
               <p className="text-sm text-gray-600">
-                Select the functional typological category for your shelter:
+                AASHRAY designs <strong>Community Shelters</strong>. This shelter type is pre-selected for every
+                project.
               </p>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
-                {shelterTypes.map(t => {
-                  const isSelected = currentDesign.shelter_type === t.id;
-                  return (
-                    <div
-                      key={t.id}
-                      onClick={() => updateDesign({ shelter_type: t.id })}
-                      className={`p-4 rounded-2xl border-2 cursor-pointer transition-all duration-150 ${
-                        isSelected
-                          ? 'border-[#075C55] bg-[#EFF6EE] shadow-xs'
-                          : 'border-[#E5E3D8] hover:border-[#075C55]/40 bg-white'
-                      }`}
-                    >
-                      <div className="flex items-center space-x-3">
-                        <span className="text-2xl">{t.icon}</span>
-                        <div className="flex-1">
-                          <div className="flex items-center justify-between">
-                            <span className="font-bold text-[#075C55] text-sm">{t.name}</span>
-                            {isSelected && <CheckCircle2 className="w-4 h-4 text-[#075C55]" />}
-                          </div>
-                          <p className="text-xs text-gray-500 mt-0.5">{t.desc}</p>
-                        </div>
-                      </div>
+              <div className="p-4 rounded-2xl border-2 border-[#075C55] bg-[#EFF6EE] shadow-xs">
+                <div className="flex items-center space-x-3">
+                  <span className="text-2xl">🏛️</span>
+                  <div className="flex-1">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-[#075C55] text-sm">Community Shelter</span>
+                      <CheckCircle2 className="w-4 h-4 text-[#075C55]" />
                     </div>
-                  );
-                })}
+                    <p className="text-xs text-gray-500 mt-0.5">
+                      Public or defensive gathering hall with moderate occupancy, built for climate-responsive thermal comfort.
+                    </p>
+                  </div>
+                </div>
               </div>
             </div>
           )}
@@ -915,7 +1174,7 @@ export const OnboardingWizard: React.FC = () => {
             <div className="space-y-6">
               <div>
                 <p className="text-sm text-gray-600">
-                  Specify the primary external architectural dimensions in meters. You can upload an existing floor plan for automatic dimension detection, or enter measurements manually.
+                  Upload your floor plan — the model reads the shelter's external length and width automatically. Dimensions are never typed by hand.
                 </p>
               </div>
 
@@ -928,11 +1187,30 @@ export const OnboardingWizard: React.FC = () => {
                       House Floor Plan (Automatic Dimension Detection)
                     </span>
                   </div>
-                  {floorPlanAnalysis && (
-                    <span className="text-[10px] bg-mint text-forest font-semibold px-2 py-0.5 rounded-full border border-[#A5D6A7]">
-                      {floorPlanAnalysis.has_dimensions ? 'Dimensions Detected' : 'Requires Calibration'}
-                    </span>
-                  )}
+                  <div className="flex items-center gap-2 flex-wrap justify-end">
+                    <select
+                      value={floorPlanAiMode}
+                      onChange={e => setFloorPlanAiMode(e.target.value as 'auto' | 'cv' | 'off')}
+                      disabled={isAnalyzing}
+                      title="AI layer for floor plan detection and building understanding"
+                      className="text-[10px] font-semibold text-forest bg-white border border-[#D5D3C5] rounded-lg px-2 py-1 focus:ring-1 focus:ring-forest outline-none disabled:opacity-60"
+                    >
+                      <option value="auto">AI: YOLO26 + Qwen2.5-VL</option>
+                      <option value="cv">AI: YOLO26 only (skip Qwen)</option>
+                      <option value="off">AI: Off (OpenCV only)</option>
+                    </select>
+                    {floorPlanAnalysis && (
+                      <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${
+                        floorPlanAnalysis.needs_review
+                          ? 'bg-amber-50 text-amber-900 border-amber-300'
+                          : 'bg-mint text-forest border-[#A5D6A7]'
+                      }`}>
+                        {floorPlanAnalysis.needs_review
+                          ? 'Auto-Estimated — Verify'
+                          : floorPlanAnalysis.has_dimensions ? 'Dimensions Detected' : 'Requires Calibration'}
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 {/* Hidden File Input */}
@@ -1024,10 +1302,11 @@ export const OnboardingWizard: React.FC = () => {
                       <div className="bg-white rounded-xl border border-[#E5E3D8] p-6 text-center space-y-2">
                         <Loader2 className="w-6 h-6 animate-spin text-forest mx-auto" />
                         <p className="text-xs font-bold text-forest">
-                          Analyzing floor plan geometry & OCR dimensions...
+                          Analyzing floor plan geometry, AI detections & building understanding...
                         </p>
                         <p className="text-[11px] text-gray-500">
-                          Detecting walls, dimension annotations, drawing scale, and envelope bounds...
+                          OpenCV walls & scale calibration + YOLO26 object detection + Qwen2.5-VL plan reading
+                          (AI understanding can take longer on CPU).
                         </p>
                       </div>
                     )}
@@ -1060,50 +1339,124 @@ export const OnboardingWizard: React.FC = () => {
                     {floorPlanAnalysis && !isAnalyzing && (
                       <div className="space-y-3">
                         <div className="relative bg-white rounded-xl border border-[#D5D3C5] overflow-hidden">
-                          <div className="p-2 border-b border-[#EFECE0] bg-[#FAF9F5] flex items-center justify-between text-[11px] text-gray-500">
-                            <span className="font-semibold text-forest">Visual Dimension Verification</span>
-                            <span>Detected envelope & measurement markers</span>
+                          <div className="p-2 border-b border-[#EFECE0] bg-[#FAF9F5] flex items-center justify-between gap-2 text-[11px] text-gray-500 flex-wrap">
+                            <span className="font-semibold text-forest">
+                              {showAiPreview && floorPlanAnalysis.ai_preview_image
+                                ? 'AI Detection & Understanding Preview'
+                                : 'Visual Dimension Verification'}
+                            </span>
+                            {floorPlanAnalysis.ai_preview_image ? (
+                              <div className="flex items-center gap-1 bg-white rounded-lg border border-[#E5E3D8] p-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setShowAiPreview(false)}
+                                  className={`px-2 py-0.5 rounded-md text-[10px] font-bold flex items-center gap-1 transition-colors ${
+                                    !showAiPreview ? 'bg-forest text-white' : 'text-gray-600 hover:bg-[#FAF9F5]'
+                                  }`}
+                                >
+                                  <Ruler className="w-3 h-3" />
+                                  Dimensions
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setShowAiPreview(true)}
+                                  className={`px-2 py-0.5 rounded-md text-[10px] font-bold flex items-center gap-1 transition-colors ${
+                                    showAiPreview ? 'bg-forest text-white' : 'text-gray-600 hover:bg-[#FAF9F5]'
+                                  }`}
+                                >
+                                  <Eye className="w-3 h-3" />
+                                  AI overlay
+                                </button>
+                              </div>
+                            ) : (
+                              <span>Detected envelope & measurement markers</span>
+                            )}
                           </div>
                           <div className="p-2 flex items-center justify-center max-h-72 overflow-hidden bg-slate-50">
                             <img
-                              src={floorPlanAnalysis.preview_image || floorPlanAnalysis.raw_preview_image}
-                              alt="Floor plan with detected dimensions"
+                              src={
+                                showAiPreview && floorPlanAnalysis.ai_preview_image
+                                  ? floorPlanAnalysis.ai_preview_image
+                                  : floorPlanAnalysis.preview_image || floorPlanAnalysis.raw_preview_image
+                              }
+                              alt={
+                                showAiPreview && floorPlanAnalysis.ai_preview_image
+                                  ? 'Floor plan with YOLO26 detections and Qwen2.5-VL room suggestions'
+                                  : 'Floor plan with detected dimensions'
+                              }
                               className="max-h-64 w-auto object-contain rounded-lg shadow-2xs"
                             />
                           </div>
                         </div>
 
-                        {/* CASE 1: Dimensions Detected Successfully */}
+                        {/* CASE 1: Dimensions resolved (printed labels / drawing scale / user reference) */}
                         {floorPlanAnalysis.has_dimensions ? (
                           <div className="bg-mint/40 border border-[#A5D6A7] rounded-xl p-3.5 space-y-2.5">
                             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
                               <div>
                                 <div className="flex items-center space-x-1.5 text-forest font-bold text-xs">
                                   <CheckCircle2 className="w-4 h-4 text-forest" />
-                                  <span>Dimensions Detected Successfully</span>
+                                  <span>
+                                    {floorPlanAnalysis.dimension_source === 'printed_labels'
+                                      ? 'Dimensions Read from Printed Plan Labels'
+                                      : floorPlanAnalysis.dimension_source === 'scale_ratio'
+                                        ? 'Dimensions Derived from Drawing Scale'
+                                        : floorPlanAnalysis.dimension_source === 'reference'
+                                          ? 'Dimensions Calibrated from Your Reference'
+                                          : floorPlanAnalysis.dimension_source === 'auto_estimate' || floorPlanAnalysis.needs_review
+                                            ? 'Dimensions Auto-Estimated — Please Verify'
+                                            : 'Dimensions Detected Successfully'}
+                                  </span>
                                 </div>
                                 <div className="text-sm font-extrabold text-forest mt-0.5">
-                                  Length: {floorPlanAnalysis.length_m} m &nbsp;•&nbsp; Width: {floorPlanAnalysis.width_m} m
+                                  Length: {Number(floorPlanAnalysis.length_m).toFixed(2)} m &nbsp;•&nbsp; Width: {Number(floorPlanAnalysis.width_m).toFixed(2)} m
                                 </div>
                               </div>
 
-                              <button
-                                type="button"
-                                onClick={handleApplyDimensions}
-                                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all shadow-xs flex items-center space-x-1.5 ${
-                                  dimensionsApplied
-                                    ? 'bg-forest text-white'
-                                    : 'bg-forest hover:bg-teal-dark text-white'
-                                }`}
-                              >
-                                <Check className="w-3.5 h-3.5" />
-                                <span>{dimensionsApplied ? 'Applied to Model' : 'Confirm & Apply'}</span>
-                              </button>
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <button
+                                  type="button"
+                                  onClick={() => setShowRecalibrationForm(v => !v)}
+                                  disabled={isAnalyzing}
+                                  className="px-3 py-1.5 rounded-xl text-[11px] font-bold border border-forest/30 bg-white/80 hover:bg-white text-forest transition-colors flex items-center space-x-1 disabled:opacity-50"
+                                >
+                                  <Ruler className="w-3.5 h-3.5" />
+                                  <span>{showRecalibrationForm ? 'Hide Override' : 'Recalibrate / Override'}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={handleApplyDimensions}
+                                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all shadow-xs flex items-center space-x-1.5 ${
+                                    dimensionsApplied
+                                      ? 'bg-forest text-white'
+                                      : 'bg-forest hover:bg-teal-dark text-white'
+                                  }`}
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                  <span>{dimensionsApplied ? 'Applied to Model' : 'Confirm & Apply'}</span>
+                                </button>
+                              </div>
                             </div>
+
+                            {floorPlanAnalysis.message && (
+                              <p className="text-[11px] text-forest/90 leading-relaxed">
+                                {floorPlanAnalysis.message}
+                              </p>
+                            )}
+
+                            {floorPlanAnalysis.needs_review && (
+                              <p className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 leading-relaxed">
+                                This is a labelled auto-estimate: {Number(floorPlanAnalysis.auto_estimate?.prior_area_m2 ?? 16)} m²
+                                footprint prior with the drawing's aspect ratio (confidence{' '}
+                                {Math.round(Number(floorPlanAnalysis.auto_estimate?.confidence ?? floorPlanAnalysis.confidence) * 100)}%).
+                                Verify it against a real measurement, or use Recalibrate / Override below — lengths outside
+                                1.5–30 m are rejected and the current calibration is kept.
+                              </p>
+                            )}
 
                             <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-[#A5D6A7]/50 text-[11px] text-forest/90">
                               <span className="bg-white/80 px-2 py-0.5 rounded-md font-medium border border-[#A5D6A7]">
-                                Unit: <strong>{floorPlanAnalysis.detected_unit || 'meters'}</strong>
+                                Source: <strong>{dimensionSourceLabel}</strong>
                               </span>
                               {floorPlanAnalysis.detected_scale && (
                                 <span className="bg-white/80 px-2 py-0.5 rounded-md font-medium border border-[#A5D6A7]">
@@ -1115,76 +1468,63 @@ export const OnboardingWizard: React.FC = () => {
                               </span>
                               <span className="text-forest text-[11px] italic">
                                 {dimensionsApplied
-                                  ? '✓ Populated in Length & Width fields below.'
-                                  : 'Click Confirm to populate the fields below.'}
+                                  ? '✓ Detected dimensions applied to the shelter model.'
+                                  : 'Click Confirm to apply these detected dimensions to the shelter model.'}
                               </span>
                             </div>
+
+                            {showRecalibrationForm && (
+                              <div className="bg-white/80 border border-[#A5D6A7] rounded-lg p-3">
+                                {renderCalibrationForm()}
+                              </div>
+                            )}
                           </div>
                         ) : (
-                          /* CASE 2: No Dimensions / Scale Detected (Never Guess!) */
+                          /* CASE 2: Not calibrated yet (Never Guess!) */
                           <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-xl p-3.5 space-y-3">
                             <div className="flex items-start space-x-2">
                               <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                               <div className="text-xs">
                                 <p className="font-bold text-amber-900">
-                                  No Clear Dimension Labels or Scale Found
+                                  {printedConflict
+                                    ? 'Printed Dimensions Could Not Be Verified'
+                                    : 'Rooms Located — Manual Calibration Recommended'}
                                 </p>
-                                <p className="text-amber-800 text-[11px] mt-0.5">
-                                  AASHRAY never invents or guesses dimensions. To calibrate this drawing, provide a known reference measurement or select its architectural scale:
+                                <p className="text-amber-800 text-[11px] mt-0.5 leading-relaxed">
+                                  {printedConflict
+                                    ? `${printedConflict}. Enter one known side length below to calibrate, or upload again to use the labelled auto-estimate.`
+                                    : 'AASHRAY has located the rooms and walls, but a 2D floor-plan image alone cannot reveal real-world meters. Enter one known side length you measured on site (1.5–30 m), or use the drawing scale when available.'}
                                 </p>
                               </div>
                             </div>
 
-                            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-1 items-end">
-                              <div className="sm:col-span-5">
-                                <label className="block text-[10px] font-bold uppercase tracking-wider text-amber-900 mb-1">
-                                  Known Frontage Length (m)
-                                </label>
-                                <input
-                                  type="number"
-                                  step="0.5"
-                                  min="1"
-                                  max="30"
-                                  placeholder="e.g. 6.0"
-                                  value={calibrationRefM}
-                                  onChange={e => setCalibrationRefM(e.target.value)}
-                                  className="w-full text-xs font-bold text-forest bg-white border border-amber-300 rounded-lg px-2.5 py-1.5 focus:ring-1 focus:ring-forest outline-none"
-                                />
-                              </div>
-
-                              <div className="sm:col-span-4">
-                                <label className="block text-[10px] font-bold uppercase tracking-wider text-amber-900 mb-1">
-                                  Drawing Scale
-                                </label>
-                                <select
-                                  value={calibrationScale}
-                                  onChange={e => setCalibrationScale(e.target.value)}
-                                  className="w-full text-xs font-bold text-forest bg-white border border-amber-300 rounded-lg px-2 py-1.5 focus:ring-1 focus:ring-forest outline-none"
-                                >
-                                  <option value="1:100">1:100</option>
-                                  <option value="1:50">1:50</option>
-                                  <option value="1:200">1:200</option>
-                                  <option value="1:500">1:500</option>
-                                </select>
-                              </div>
-
-                              <div className="sm:col-span-3">
-                                <button
-                                  type="button"
-                                  onClick={handleCalibrate}
-                                  disabled={isCalibrating || !calibrationRefM}
-                                  className="w-full px-3 py-1.5 rounded-lg bg-forest hover:bg-teal-dark text-white font-bold text-xs flex items-center justify-center space-x-1 shadow-xs disabled:opacity-50 transition-all"
-                                >
-                                  {isCalibrating ? (
-                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                  ) : (
-                                    <Ruler className="w-3.5 h-3.5" />
-                                  )}
-                                  <span>Calibrate</span>
-                                </button>
-                              </div>
-                            </div>
+                            {renderCalibrationForm()}
                           </div>
+                        )}
+
+                        <FloorPlanAIPanel
+                          ai={floorPlanAnalysis.ai}
+                          rooms={floorPlanAnalysis.rooms}
+                        />
+
+                        {floorPlanAnalysis.floorplan_id && (
+                          <RoomReviewEditor
+                            floorplanId={floorPlanAnalysis.floorplan_id}
+                            rooms={reviewedRooms ?? floorPlanAnalysis.rooms ?? []}
+                            lengthM={currentDesign.length_m}
+                            widthM={currentDesign.width_m}
+                            calibrated={Boolean(floorPlanAnalysis.has_dimensions)}
+                            aspectRatio={
+                              floorPlanAnalysis.has_dimensions &&
+                              floorPlanAnalysis.length_m &&
+                              floorPlanAnalysis.width_m
+                                ? floorPlanAnalysis.width_m / floorPlanAnalysis.length_m
+                                : floorPlanAnalysis.horizontal_px && floorPlanAnalysis.vertical_px
+                                  ? floorPlanAnalysis.vertical_px / floorPlanAnalysis.horizontal_px
+                                  : undefined
+                            }
+                            onSaved={savedRooms => setReviewedRooms(savedRooms)}
+                          />
                         )}
                       </div>
                     )}
@@ -1192,106 +1532,81 @@ export const OnboardingWizard: React.FC = () => {
                 )}
               </div>
 
-              {/* SECTION: Architectural Envelope Dimensions (Manual / Populated) */}
+              {/* SECTION: Architectural Envelope Dimensions (Model-Detected, Read-Only) */}
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold text-forest uppercase tracking-wider">
                     Shelter Dimensions (Length, Width & Height)
                   </span>
                   <span className="text-[11px] text-gray-500">
-                    Values populate from plan, or adjust manually
+                    Set automatically from the floor-plan detection model
                   </span>
                 </div>
 
                 <div className="grid grid-cols-3 gap-4">
                   <div className="bg-[#FAF9F5] p-4 rounded-2xl border border-[#E5E3D8]">
-                    <label className="block text-xs font-bold text-forest uppercase tracking-wider mb-1">
+                    <span className="block text-xs font-bold text-forest uppercase tracking-wider mb-1">
                       Length (m)
-                    </label>
-                    <input
-                      type="number"
-                      step="0.1"
-                      min="1.5"
-                      max="30"
-                      value={currentDesign.length_m}
-                      onChange={e => {
-                        const newL = parseFloat(e.target.value) || 4.0;
-                        updateDesign({ length_m: newL });
-                        setDimensionsApplied(false);
-                        if (floorPlanAnalysis?.floorplan_id) {
-                          saveFloorPlanMeasurementsApi(
-                            floorPlanAnalysis.floorplan_id,
-                            newL,
-                            currentDesign.width_m,
-                            currentDesign.height_m
-                          );
-                        }
-                      }}
-                      className="w-full text-2xl font-bold text-forest bg-white border border-[#D5D3C5] rounded-xl px-3 py-2 text-center focus:ring-2 focus:ring-forest outline-none"
-                    />
-                    <span className="text-[11px] text-gray-400 text-center block mt-1">Frontage</span>
+                    </span>
+                    <div
+                      aria-readonly="true"
+                      className="w-full text-2xl font-bold text-forest bg-white/70 border border-[#E5E3D8] rounded-xl px-3 py-2 text-center"
+                    >
+                      {hasDetectedDimensions
+                        ? Number(floorPlanAnalysis?.length_m).toFixed(2)
+                        : '—'}
+                    </div>
+                    <span className="text-[11px] text-gray-400 text-center block mt-1">
+                      Detected frontage
+                    </span>
                   </div>
 
                   <div className="bg-[#FAF9F5] p-4 rounded-2xl border border-[#E5E3D8]">
-                    <label className="block text-xs font-bold text-forest uppercase tracking-wider mb-1">
+                    <span className="block text-xs font-bold text-forest uppercase tracking-wider mb-1">
                       Width (m)
-                    </label>
-                    <input
-                      type="number"
-                      step="0.1"
-                      min="1.5"
-                      max="30"
-                      value={currentDesign.width_m}
-                      onChange={e => {
-                        const newW = parseFloat(e.target.value) || 3.0;
-                        updateDesign({ width_m: newW });
-                        setDimensionsApplied(false);
-                        if (floorPlanAnalysis?.floorplan_id) {
-                          saveFloorPlanMeasurementsApi(
-                            floorPlanAnalysis.floorplan_id,
-                            currentDesign.length_m,
-                            newW,
-                            currentDesign.height_m
-                          );
-                        }
-                      }}
-                      className="w-full text-2xl font-bold text-forest bg-white border border-[#D5D3C5] rounded-xl px-3 py-2 text-center focus:ring-2 focus:ring-forest outline-none"
-                    />
-                    <span className="text-[11px] text-gray-400 text-center block mt-1">Depth</span>
+                    </span>
+                    <div
+                      aria-readonly="true"
+                      className="w-full text-2xl font-bold text-forest bg-white/70 border border-[#E5E3D8] rounded-xl px-3 py-2 text-center"
+                    >
+                      {hasDetectedDimensions
+                        ? Number(floorPlanAnalysis?.width_m).toFixed(2)
+                        : '—'}
+                    </div>
+                    <span className="text-[11px] text-gray-400 text-center block mt-1">
+                      Detected depth
+                    </span>
                   </div>
 
                   <div className="bg-[#FAF9F5] p-4 rounded-2xl border border-[#E5E3D8]">
-                    <label className="block text-xs font-bold text-forest uppercase tracking-wider mb-1">
+                    <span className="block text-xs font-bold text-forest uppercase tracking-wider mb-1">
                       Height (m)
-                    </label>
-                    <input
-                      type="number"
-                      step="0.1"
-                      min="1.8"
-                      max="10"
-                      value={currentDesign.height_m}
-                      onChange={e => {
-                        const newH = parseFloat(e.target.value) || 2.8;
-                        updateDesign({ height_m: newH });
-                        if (floorPlanAnalysis?.floorplan_id) {
-                          saveFloorPlanMeasurementsApi(
-                            floorPlanAnalysis.floorplan_id,
-                            currentDesign.length_m,
-                            currentDesign.width_m,
-                            newH
-                          );
-                        }
-                      }}
-                      className="w-full text-2xl font-bold text-forest bg-white border border-[#D5D3C5] rounded-xl px-3 py-2 text-center focus:ring-2 focus:ring-forest outline-none"
-                    />
-                    <span className="text-[11px] text-gray-400 text-center block mt-1">Ceiling Height</span>
+                    </span>
+                    <div
+                      aria-readonly="true"
+                      className="w-full text-2xl font-bold text-forest bg-white/70 border border-[#E5E3D8] rounded-xl px-3 py-2 text-center"
+                    >
+                      {Number(currentDesign.height_m).toFixed(1)}
+                    </div>
+                    <span className="text-[11px] text-gray-400 text-center block mt-1">
+                      Standard ceiling height
+                    </span>
                   </div>
                 </div>
 
-                <div className="bg-soft-blue/40 border border-[#BBDDFF] rounded-2xl p-4 flex items-center justify-between text-xs text-[#1E3A8A]">
-                  <span>Total Floor Area: <strong>{(currentDesign.length_m * currentDesign.width_m).toFixed(1)} m²</strong></span>
-                  <span>Enclosed Volume: <strong>{(currentDesign.length_m * currentDesign.width_m * currentDesign.height_m).toFixed(1)} m³</strong></span>
-                </div>
+                {!hasDetectedDimensions && (
+                  <p className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+                    Length and width stay blank until the floor-plan model detects them (or you
+                    calibrate one known side above). They cannot be typed manually.
+                  </p>
+                )}
+
+                {hasDetectedDimensions && (
+                  <div className="bg-soft-blue/40 border border-[#BBDDFF] rounded-2xl p-4 flex items-center justify-between text-xs text-[#1E3A8A]">
+                    <span>Total Floor Area: <strong>{(Number(floorPlanAnalysis?.length_m) * Number(floorPlanAnalysis?.width_m)).toFixed(1)} m²</strong></span>
+                    <span>Enclosed Volume: <strong>{(Number(floorPlanAnalysis?.length_m) * Number(floorPlanAnalysis?.width_m) * currentDesign.height_m).toFixed(1)} m³</strong></span>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -1517,21 +1832,37 @@ export const OnboardingWizard: React.FC = () => {
               {/* LIVE ANALYSIS RESULTS FEEDBACK CARD */}
               {analysisResult && (
                 <div className="bg-[#EFF6EE] border-2 border-[#075C55] rounded-2xl p-4 space-y-3 shadow-sm animate-in fade-in slide-in-from-top-2 duration-200">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
                     <div className="flex items-center space-x-2">
                       <Sparkles className="w-5 h-5 text-[#075C55]" />
                       <h4 className="font-bold text-sm text-[#075C55]">
                         {analysisResult.title}
                       </h4>
                     </div>
-                    <span className="text-xs font-bold bg-[#075C55] text-white px-3 py-1 rounded-full shadow-2xs">
-                      {analysisResult.compatibilityScore}% Compatibility
+                    <span className="text-[11px] font-bold bg-[#075C55] text-white px-3 py-1 rounded-full shadow-2xs">
+                      {analysisResult.badge}
                     </span>
                   </div>
 
                   <p className="text-xs text-gray-600">
                     {analysisResult.description}
                   </p>
+
+                  {analysisResult.recommended.length > 0 && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                      {analysisResult.recommended.map(item => (
+                        <div key={item.label} className="bg-white/80 rounded-xl border border-[#C5D9BF] px-3 py-2">
+                          <span className="block text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                            {item.label}
+                          </span>
+                          <span className="block text-xs font-bold text-[#075C55] leading-snug">{item.name}</span>
+                          {item.detail && (
+                            <span className="block text-[10px] text-gray-500 mt-0.5">{item.detail}</span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
 
                   <div className="space-y-1.5 pt-1">
                     {analysisResult.suggestions.map((sug, idx) => (
@@ -1541,6 +1872,12 @@ export const OnboardingWizard: React.FC = () => {
                       </div>
                     ))}
                   </div>
+
+                  {analysisResult.principle && (
+                    <p className="text-[11px] text-gray-500 pt-1 border-t border-[#CDE0C8]">
+                      {analysisResult.principle}
+                    </p>
+                  )}
 
                   <div className="pt-2 flex justify-end">
                     <button
@@ -1623,7 +1960,7 @@ export const OnboardingWizard: React.FC = () => {
           {step < 5 ? (
             <button
               disabled={step === 1 && !currentDesign.location_id}
-              onClick={() => setStep(step + 1)}
+              onClick={handleNextStep}
               className={`flex items-center space-x-2 px-7 py-2.5 rounded-2xl font-bold text-sm shadow-md transition-all ${
                 step === 1 && !currentDesign.location_id
                   ? 'bg-gray-300 text-gray-500 cursor-not-allowed opacity-60'
