@@ -37,3 +37,17 @@ backend/uploads/datasheets/test_custom_mud_99_*.txt
 backend/training/datasets/
 backend/training/runs/
 backend/training/outputs/
+
+venv/
+.venv/
+__pycache__/
+*.pyc
+node_modules/
+dist/
+build/
+.env
+.env.*
+!.env.example
+
+# Qwen AI models
+backend/models/qwen2.5-vl-3b/*.gguf
