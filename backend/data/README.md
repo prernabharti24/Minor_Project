@@ -6,4 +6,4 @@ The legacy JSON file-based database (`climates.json`, `materials.json`) has been
 - Tables: `climates`, `materials`, `shelters`, `simulations`, `design_reports`, `users`
 - ORM: SQLAlchemy with PyMySQL driver
 - Configuration: Controlled via `.env`
-- Original JSON datasets have been backed up in `backend/data_backup/` and seeded into MySQL.
+- Legacy JSON datasets were replaced by MySQL; seed data is generated directly by `backend/seed_data.py` (from `material_service.py` and `weather_service.py`).

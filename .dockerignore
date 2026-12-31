@@ -32,12 +32,10 @@ __pycache__/
 Thumbs.db
 *.log
 
-# Large archives & documentation dumps
+# Large archives
 *.zip
-AASHRAY_FULL_PROJECT_CODE.md
 
 # Persistent runtime data (mounted as Docker volumes at runtime)
 backend/thermal_simulation/simulations/*
 backend/uploads/*
 backend/reports/*
-backend/data_backup/
