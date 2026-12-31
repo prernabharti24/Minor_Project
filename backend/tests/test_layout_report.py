@@ -749,6 +749,166 @@ def test_hot_climate_pdf_uses_reflective_strategy(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# Nine-room uploaded plan: every room kept in both plans; 6-page PDF stays intact
+# ---------------------------------------------------------------------------
+NINE_ROOM_PLAN = [
+    {"id": "room_1", "role": "living", "name": "Living Room", "x_m": 1.584, "y_m": 0.153, "w_m": 6.057, "h_m": 4.802, "area_m2": 29.09},
+    {"id": "room_2", "role": "bedroom", "name": "Bedroom", "x_m": 0.063, "y_m": 5.004, "w_m": 4.077, "h_m": 1.9, "area_m2": 7.75},
+    {"id": "room_3", "role": "kitchen", "name": "Kitchen", "x_m": 7.776, "y_m": 2.756, "w_m": 1.161, "h_m": 4.141, "area_m2": 4.81},
+    {"id": "room_4", "role": "bathroom", "name": "Bathroom", "x_m": 0.162, "y_m": 0.153, "w_m": 2.835, "h_m": 1.9, "area_m2": 5.39},
+    {"id": "room_5", "role": "store", "name": "Store / Buffer", "x_m": 4.266, "y_m": 2.756, "w_m": 3.375, "h_m": 2.54, "area_m2": 8.57},
+    {"id": "room_6", "role": "store", "name": "Store / Buffer", "x_m": 0.162, "y_m": 2.185, "w_m": 2.718, "h_m": 2.68, "area_m2": 7.28},
+    {"id": "room_7", "role": "store", "name": "Store / Buffer", "x_m": 7.776, "y_m": 0.153, "w_m": 0.981, "h_m": 2.471, "area_m2": 2.42},
+    {"id": "room_8", "role": "store", "name": "Store / Buffer", "x_m": 6.336, "y_m": 5.401, "w_m": 1.305, "h_m": 1.406, "area_m2": 1.83},
+    {"id": "room_new_1798625568331", "role": "store", "name": "Room 9", "x_m": 5.04, "y_m": 3.898, "w_m": 1.8, "h_m": 1.392, "area_m2": 2.51},
+]
+NINE_ROOM_NAMES = ["Living Room", "Bedroom", "Kitchen", "Bathroom",
+                   "Store / Buffer", "Store / Buffer", "Store / Buffer", "Store / Buffer", "Room 9"]
+
+
+def _assert_clean_partition(rooms: list, length_m: float, width_m: float) -> None:
+    for room in rooms:
+        assert -1e-6 <= room["x_m"] and room["x_m"] + room["w_m"] <= length_m + 1e-6
+        assert -1e-6 <= room["y_m"] and room["y_m"] + room["h_m"] <= width_m + 1e-6
+        assert room["area_m2"] == pytest.approx(room["w_m"] * room["h_m"], abs=0.02)
+    assert sum(r["area_m2"] for r in rooms) == pytest.approx(length_m * width_m, abs=0.08)
+    for i, a in enumerate(rooms):
+        for b in rooms[i + 1:]:
+            ox = max(0.0, min(a["x_m"] + a["w_m"], b["x_m"] + b["w_m"]) - max(a["x_m"], b["x_m"]))
+            oy = max(0.0, min(a["y_m"] + a["h_m"], b["y_m"] + b["h_m"]) - max(a["y_m"], b["y_m"]))
+            assert ox * oy < 1e-4, f"rooms overlap: {a['name']} / {b['name']}"
+
+
+def _assert_zones_separated(rooms: list, preferred: str) -> None:
+    hab = [r for r in rooms if r["zone"] == "primary_habitable"]
+    buf = [r for r in rooms if r["zone"] != "primary_habitable"]
+    assert hab and buf
+    if preferred == "front":
+        assert min(r["y_m"] for r in hab) >= max(r["y_m"] + r["h_m"] for r in buf) - 1e-6
+    elif preferred == "back":
+        assert max(r["y_m"] + r["h_m"] for r in hab) <= min(r["y_m"] for r in buf) + 1e-6
+    elif preferred == "left":
+        assert max(r["x_m"] + r["w_m"] for r in hab) <= min(r["x_m"] for r in buf) + 1e-6
+    elif preferred == "right":
+        assert min(r["x_m"] for r in hab) >= max(r["x_m"] + r["w_m"] for r in buf) - 1e-6
+
+
+def test_nine_room_plan_retains_every_room_in_existing_and_proposed():
+    climate = _climate("jaisalmer")
+    design = _design(location_id="jaisalmer", orientation_deg=180.0, length_m=9.0, width_m=6.96)
+    plan = build_layout_plan(design, climate, detected_rooms=copy.deepcopy(NINE_ROOM_PLAN))
+    L, W = design.length_m, design.width_m
+    existing, proposed = plan["existing_rooms"], plan["proposed_rooms"]
+    assert plan["existing_room_count"] == 9
+    assert plan["proposed_room_count"] == 9
+    assert [r["name"] for r in existing] == NINE_ROOM_NAMES
+    assert [r["name"] for r in proposed] == NINE_ROOM_NAMES
+    assert [r["id"] for r in existing] == [r["id"] for r in NINE_ROOM_PLAN]
+    # Detector boxes in the upload overlap; both plans must come out as a clean partition.
+    assert any(r.get("boundary_normalised") for r in existing)
+    _assert_clean_partition(existing, L, W)
+    _assert_clean_partition(proposed, L, W)
+    # Solar zoning drives placement: living/bedroom on the preferred (back) band, services buffering the front.
+    assert plan["sun_analysis"]["preferred_side"] == "back"
+    for room in proposed:
+        expected = "primary_habitable" if room["role"] in ("living", "bedroom") else "buffer_service"
+        assert room["zone"] == expected
+    _assert_zones_separated(proposed, "back")
+    # Wording is driven by the actual room mix, not a fixed 5-room template.
+    mods = " ".join(plan["modifications"])
+    assert "Retained all 9 rooms" in mods
+    assert "Living Room and Bedroom" in mods and "Store / Buffer x4 and Room 9" in mods
+
+
+@pytest.mark.parametrize("orientation,preferred", [(0.0, "front"), (90.0, "left"), (180.0, "back"), (270.0, "right")])
+def test_nine_room_proposal_follows_each_preferred_side(orientation, preferred):
+    climate = _climate("jaisalmer")
+    design = _design(location_id="jaisalmer", orientation_deg=orientation, length_m=9.0, width_m=6.96)
+    plan = build_layout_plan(design, climate, detected_rooms=copy.deepcopy(NINE_ROOM_PLAN))
+    assert plan["sun_analysis"]["preferred_side"] == preferred
+    proposed = plan["proposed_rooms"]
+    assert len(proposed) == 9
+    assert [r["name"] for r in proposed] == NINE_ROOM_NAMES
+    _assert_clean_partition(proposed, design.length_m, design.width_m)
+    _assert_zones_separated(proposed, preferred)
+
+
+def _nine_room_bundle():
+    bundle = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    climate = _climate("jaisalmer")
+    design = _design(location_id="jaisalmer", orientation_deg=180.0, length_m=9.0, width_m=6.96)
+    plan = build_layout_plan(design, climate, detected_rooms=copy.deepcopy(NINE_ROOM_PLAN))
+    bundle["design"] = design.model_dump(mode="json")
+    bundle["climate"] = climate
+    bundle["climate_profile"] = plan["climate_profile"]
+    bundle["sun_analysis"] = plan["sun_analysis"]
+    bundle["material_strategy"] = plan["material_strategy"]
+    bundle["modified_design"] = plan["modified_design"]
+    bundle["layout"] = {k: plan[k] for k in ("footprint", "existing_rooms", "proposed_rooms", "room_guidance",
+                                             "modifications", "existing_room_count", "proposed_room_count")}
+    return bundle, plan
+
+
+def test_nine_room_pdf_is_exactly_six_pages_with_dynamic_room_mix():
+    bundle, plan = _nine_room_bundle()
+    pdf_bytes = build_five_page_report_pdf(bundle)
+    n_pages, pages = _pdf_pages_text(pdf_bytes)
+    compact = [" ".join(p.split()) for p in pages]
+    assert n_pages == 6, f"expected exactly 6 pages for a 9-room plan, got {n_pages}"
+    for idx in range(6):
+        assert f"Page {idx + 1} of 6" in compact[idx]
+    # Page 2: all nine rooms in the placement table and dynamic wording.
+    assert "Room 9" in compact[1]
+    assert "Store / Buffer x4" in compact[1]
+    assert "Living Room and Bedroom are on the back (bottom) edge" in compact[1]
+    assert "buffer on the front (top) edge" in compact[1]
+    # Page 3: both plans keep 9 rooms and list every room name.
+    assert "9 → 9" in compact[2]
+    assert "Retained all 9 rooms" in compact[2]
+    assert "Room 9" in compact[2] and "Store / Buffer ×4" in compact[2]
+    assert "Living Room 26.2" in compact[2]
+    assert "(overlapping boxes re-fitted to clean, non-overlapping boundaries)" in compact[2]
+    # Page 4: nine rows of room material rationale still fit on one page.
+    assert "Room 9" in compact[3] and "Store / Buffer" in compact[3]
+    # Page 6 back-link still points at Page 1 and Page 1 button points at Page 6.
+    links = _pdf_link_target_pages(pdf_bytes)
+    assert (1, 6) in links and (6, 1) in links
+
+
+def test_nine_room_plans_draw_a_label_for_every_room(monkeypatch):
+    import matplotlib.axes
+
+    from backend.report_pdf import _floorplan_chart, _heat_flow_diagram
+
+    calls: list = []
+    original_text = matplotlib.axes.Axes.text
+
+    def record_text(self, x, y, s, *args, **kwargs):
+        calls.append(" ".join(str(s).split()))
+        return original_text(self, x, y, s, *args, **kwargs)
+
+    monkeypatch.setattr(matplotlib.axes.Axes, "text", record_text)
+    bundle, plan = _nine_room_bundle()
+    L, W = plan["footprint"]["length_m"], plan["footprint"]["width_m"]
+
+    def assert_all_named() -> None:
+        for name in NINE_ROOM_NAMES:
+            assert any(name == c or name in c for c in calls), f"missing label for {name} in {calls[:12]}"
+
+    calls.clear()
+    _floorplan_chart(plan["existing_rooms"], L, W, "BEFORE", figsize=(3.55, 2.56), flip_y=True, show_legend=True)
+    assert_all_named()
+
+    calls.clear()
+    _floorplan_chart(plan["proposed_rooms"], L, W, "AFTER", sun=plan["sun_analysis"], figsize=(3.55, 2.56), show_legend=True)
+    assert_all_named()
+
+    calls.clear()
+    _heat_flow_diagram(bundle)
+    assert_all_named()
+
+
+# ---------------------------------------------------------------------------
 # HTTP endpoints (Elmer calls stubbed for speed)
 # ---------------------------------------------------------------------------
 

@@ -136,6 +136,8 @@ STYLE = {
     "cell_bold": ParagraphStyle("cell_bold", fontName=FONT_BOLD, fontSize=7.1, leading=9.0, textColor=INK),
     "cell_sm": ParagraphStyle("cell_sm", fontName=FONT, fontSize=6.5, leading=7.9, textColor=INK),
     "cell_sm_bold": ParagraphStyle("cell_sm_bold", fontName=FONT_BOLD, fontSize=6.5, leading=7.9, textColor=INK),
+    "cell_dense": ParagraphStyle("cell_dense", fontName=FONT, fontSize=5.9, leading=7.1, textColor=INK),
+    "cell_dense_bold": ParagraphStyle("cell_dense_bold", fontName=FONT_BOLD, fontSize=5.9, leading=7.1, textColor=INK),
     "cell_head": ParagraphStyle("cell_head", fontName=FONT_BOLD, fontSize=6.7, leading=8.2, textColor=colors.white),
     "tile_value": ParagraphStyle("tile_value", fontName=FONT_BOLD, fontSize=10.0, leading=11.8, textColor=INK, alignment=TA_CENTER),
     "tile_label": ParagraphStyle("tile_label", fontName=FONT, fontSize=6.4, leading=7.8, textColor=MUTED, alignment=TA_CENTER),
@@ -224,14 +226,15 @@ def _png_image(buf: io.BytesIO, width: float) -> Image:
 
 
 def _table(data: List[List[Any]], col_widths: List[float], header: bool = True, zebra: bool = True,
-           font_size: float = 7.2, pad: float = 2.6, align: Optional[List[str]] = None) -> Table:
+           font_size: float = 7.2, pad: float = 2.6, align: Optional[List[str]] = None,
+           vpad: float = 1.3) -> Table:
     t = Table(data, colWidths=col_widths, repeatRows=1 if header else 0)
     style = [
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
         ("LEFTPADDING", (0, 0), (-1, -1), pad),
         ("RIGHTPADDING", (0, 0), (-1, -1), pad),
-        ("TOPPADDING", (0, 0), (-1, -1), 1.3),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 1.3),
+        ("TOPPADDING", (0, 0), (-1, -1), vpad),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), vpad),
         ("LINEBELOW", (0, 0), (-1, -1), 0.35, LINE),
     ]
     if header:
@@ -467,7 +470,7 @@ def _temp_chart(baseline: Dict[str, Any], modified: Optional[Dict[str, Any]] = N
     return _fig_png(fig)
 
 
-def _sun_and_compass(sun: Dict[str, Any], design: Dict[str, Any], figsize=(7.35, 2.42)) -> io.BytesIO:
+def _sun_and_compass(sun: Dict[str, Any], design: Dict[str, Any], figsize=(7.35, 2.30)) -> io.BytesIO:
     """Left: sun path (altitude vs solar time). Right: facade compass with sun exposure."""
     from .thermal_simulation.solar_geometry import solar_position
 
@@ -518,8 +521,8 @@ def _sun_and_compass(sun: Dict[str, Any], design: Dict[str, Any], figsize=(7.35,
     # Compass + facade orientation
     axc = fig.add_subplot(1, 2, 2)
     axc.set_aspect("equal")
-    axc.set_xlim(-1.34, 1.34)
-    axc.set_ylim(-1.62, 1.30)
+    axc.set_xlim(-1.52, 1.52)
+    axc.set_ylim(-1.78, 1.42)
     axc.axis("off")
     circle = plt_circle((0, 0), 1.0, fill=False, ec="#94A3B8", lw=1.1)
     axc.add_patch(circle)
@@ -530,8 +533,8 @@ def _sun_and_compass(sun: Dict[str, Any], design: Dict[str, Any], figsize=(7.35,
         axc.plot([math.sin(r) * ln, math.sin(r)], [math.cos(r) * ln, math.cos(r)], color="#CBD5E1", lw=0.6)
     for name, deg in (("N", 0), ("E", 90), ("S", 180), ("W", 270)):
         r = math.radians(deg)
-        axc.text(math.sin(r) * 1.16, math.cos(r) * 1.16, name, ha="center", va="center",
-                 fontsize=8.6, fontweight="bold", color="#0F172A")
+        axc.text(math.sin(r) * 1.24, math.cos(r) * 1.24, name, ha="center", va="center",
+                 fontsize=8.4, fontweight="bold", color="#0F172A")
 
     orientation = float(design.get("orientation_deg", 0.0)) % 360.0
     sides = sun.get("facade_sides") or {}
@@ -550,11 +553,11 @@ def _sun_and_compass(sun: Dict[str, Any], design: Dict[str, Any], figsize=(7.35,
         axc.annotate("", xy=(math.sin(r) * length, math.cos(r) * length), xytext=(0, 0),
                      arrowprops=dict(arrowstyle="-|>", color=col, lw=2.6 if is_pref else 1.2,
                                      shrinkA=0, shrinkB=0), zorder=4)
-        label_r = 0.70 if is_pref else 0.68
+        label_r = 0.92 if is_pref else 0.90
         tx, ty = math.sin(r) * label_r, math.cos(r) * label_r
-        tag = f"{side_names[side]}{' (windows)' if is_pref else ''}\n{az:.0f}° · sun score {exp:.2f}"
-        axc.text(tx, ty, tag, ha="center", va="center", fontsize=5.8 if is_pref else 5.4, color=col,
-                 fontweight="bold" if is_pref else "normal", zorder=6, linespacing=1.25)
+        tag = f"{side_names[side]}{' (windows)' if is_pref else ''}\n{az:.0f}° · score {exp:.2f}"
+        axc.text(tx, ty, tag, ha="center", va="center", fontsize=5.6 if is_pref else 5.2, color=col,
+                 fontweight="bold" if is_pref else "normal", zorder=6, linespacing=1.22)
 
     # Sun positions (sunrise, noon, sunset) marked on the rim and listed in a readable legend
     sun_marks = ((sunrise, "Sunrise", "#D97706", "o"), (noon, "Solar noon", "#DC2626", "D"),
@@ -603,7 +606,11 @@ ROLE_COLORS = {
 def _wrap_label(name: str, max_chars: int) -> str:
     if len(name) <= max_chars:
         return name
-    words = name.replace(" / ", " / ").split()
+    if " / " in name:
+        left, right = name.split(" / ", 1)
+        if " " not in right:
+            return f"{left} /\n{right}"
+    words = name.split()
     lines: List[str] = []
     cur = ""
     for wd in words:
@@ -676,25 +683,46 @@ def _floorplan_chart(rooms: List[Dict[str, Any]], L: float, W: float, title: str
         area = room.get("area_m2")
         if area is None:
             area = w * h
-        # Label every room that is wide enough for text; shrink the font for small rooms.
-        if w >= 0.11 * L and h >= 0.11 * W:
-            area_pt = (w * h) / max(1e-6, L * W)
-            fs = 7.0 if area_pt >= 0.22 else (6.4 if area_pt >= 0.12 else (5.8 if area_pt >= 0.07 else 5.2))
-            axis_pt = 0.86 * figsize[0] * 72.0
-            span_m = (right - left)
-            pt_per_m = axis_pt / span_m
-            chars_per_pt = 0.62 * fs
-            max_chars = max(5, int(0.86 * w * pt_per_m / chars_per_pt))
+        # Label every room, wrapping and shrinking the type for compact spaces.
+        area_pt = (w * h) / max(1e-6, L * W)
+        axis_pt = 0.86 * figsize[0] * 72.0
+        span_m = max(1e-6, right - left)
+        pt_per_m = axis_pt / span_m
+        avail_w_pt = max(1.0, 0.88 * w * pt_per_m)
+        avail_h_pt = max(1.0, 0.86 * h * pt_per_m)
+        if area_pt >= 0.22:
+            fs = 7.0
+        elif area_pt >= 0.12:
+            fs = 6.4
+        elif area_pt >= 0.07:
+            fs = 5.8
+        elif area_pt >= 0.045:
+            fs = 5.2
+        elif area_pt >= 0.03:
+            fs = 4.6
+        else:
+            fs = 4.1
+        label = name
+        while True:
+            max_chars = max(4, int(avail_w_pt / max(1e-6, 0.68 * fs)))
             label = _wrap_label(name, max_chars)
+            longest = max(len(ln) for ln in label.split("\n"))
             n_lines = label.count("\n") + 1
-            has_room_for_two = h * pt_per_m > (n_lines + 1) * fs * 1.55
-            dy_top = (0.10 if n_lines == 1 else 0.16) * h if has_room_for_two else 0.0
-            ax.text(x + w / 2, y + h / 2 + dy_top, label, ha="center", va="center",
-                    fontsize=fs, fontweight="bold", color="#0F172A", zorder=6, linespacing=1.12)
-            if has_room_for_two:
-                ax.text(x + w / 2, y + h / 2 - (0.20 if n_lines == 1 else 0.24) * h,
-                        f"{float(area):.1f} m²", ha="center", va="center",
-                        fontsize=max(4.9, fs - 0.9), color="#1E293B", zorder=6)
+            fits_w = longest * 0.68 * fs <= avail_w_pt + 0.4
+            fits_h = n_lines * fs * 1.16 <= avail_h_pt + 0.4
+            if (fits_w and fits_h) or fs <= 3.6:
+                break
+            fs -= 0.2
+        n_lines = label.count("\n") + 1
+        area_fs = max(3.4, fs - 0.8)
+        has_room_for_two = h * pt_per_m > (n_lines * fs * 1.16 + area_fs * 1.25)
+        dy_top = (0.13 * h if n_lines == 1 else 0.18 * h) if has_room_for_two else 0.0
+        ax.text(x + w / 2, y + h / 2 + dy_top, label, ha="center", va="center",
+                fontsize=fs, fontweight="bold", color="#0F172A", zorder=6, linespacing=1.08)
+        if has_room_for_two:
+            ax.text(x + w / 2, y + h / 2 - (0.20 if n_lines == 1 else 0.24) * h,
+                    f"{float(area):.1f} m²", ha="center", va="center",
+                    fontsize=area_fs, color="#1E293B", zorder=6)
 
     # Highlight the solar-preferred band edge with an amber strip
     pref = highlight_side or (sun or {}).get("preferred_side")
@@ -788,6 +816,9 @@ def _heat_flow_diagram(bundle: Dict[str, Any], figsize=(7.35, 5.80)) -> io.Bytes
     ax.set_xlim(-x_pad, L + x_pad)
     ax.set_ylim(y_center - y_span / 2.0, y_center + y_span / 2.0)
     ax.set_aspect("equal", adjustable="box")
+    # Printed size of one metre inside the plan, used to fit room labels.
+    pt_per_m = min(0.976 * figsize[0] * 72.0 / x_span,
+                   0.976 * figsize[1] * 72.0 / y_span)
 
     # Outer footprint + reviewed rooms (same convention as the Page 3 before plan).
     ax.add_patch(Rectangle((0, 0), L, W, facecolor="#FFFFFF", edgecolor="none", zorder=0))
@@ -812,28 +843,46 @@ def _heat_flow_diagram(bundle: Dict[str, Any], figsize=(7.35, 5.80)) -> io.Bytes
         color = ROLE_COLORS.get(role, "#E2E8F0")
         ax.add_patch(Rectangle((x, y), w, h, facecolor=color, edgecolor="#334155",
                                lw=0.9, alpha=0.92, zorder=1))
+        name = str(room.get("name") or role.title())
+        area = room.get("area_m2")
+        if area is None:
+            area = w * h
+        # Label every room, wrapping and shrinking the type to fit compact spaces.
         share = (w * h) / max(1e-9, L * W)
-        if w >= 0.15 * L and h >= 0.15 * W:
-            name = str(room.get("name") or role.title())
-            if share >= 0.60:
-                fs, max_chars = 7.0, 20
-            elif share >= 0.22:
-                fs, max_chars = 6.0, 13
-            else:
-                fs, max_chars = 5.0, 10
+        if share >= 0.20:
+            fs = 7.0
+        elif share >= 0.10:
+            fs = 6.2
+        elif share >= 0.05:
+            fs = 5.4
+        elif share >= 0.025:
+            fs = 4.7
+        else:
+            fs = 4.2
+        avail_w_pt = max(1.0, 0.88 * w * pt_per_m)
+        avail_h_pt = max(1.0, 0.86 * h * pt_per_m)
+        label = name
+        while True:
+            max_chars = max(4, int(avail_w_pt / max(1e-6, 0.55 * fs)))
             label = _wrap_label(name, max_chars)
+            longest = max(len(ln) for ln in label.split("\n"))
             n_lines = label.count("\n") + 1
-            area = room.get("area_m2")
-            if area is None:
-                area = w * h
-            y_text = y + h * 0.56
-            ax.text(x + w / 2.0, y_text, label, ha="center", va="center",
-                    fontsize=fs, fontweight="bold", color="#0F172A", zorder=5,
-                    linespacing=1.15)
-            if h >= 0.24 * W:
-                ax.text(x + w / 2.0, y + h * 0.5 - (n_lines * 0.5 + 0.55) * 0.10 * h,
-                        f"{float(area):.1f} m²", ha="center", va="center",
-                        fontsize=max(4.8, fs - 1.1), color="#1E293B", zorder=5)
+            fits_w = longest * 0.55 * fs <= avail_w_pt + 0.4
+            fits_h = n_lines * fs * 1.14 <= avail_h_pt + 0.4
+            if (fits_w and fits_h) or fs <= 3.2:
+                break
+            fs -= 0.2
+        n_lines = label.count("\n") + 1
+        area_fs = max(3.8, fs - 0.9)
+        has_room_for_two = h * pt_per_m > (n_lines * fs * 1.14 + area_fs * 1.25)
+        dy = (0.14 * h if n_lines == 1 else 0.18 * h) if has_room_for_two else 0.0
+        ax.text(x + w / 2.0, y + h / 2.0 + dy, label, ha="center", va="center",
+                fontsize=fs, fontweight="bold", color="#0F172A", zorder=5,
+                linespacing=1.08)
+        if has_room_for_two:
+            ax.text(x + w / 2.0, y + h / 2.0 - (0.20 if n_lines == 1 else 0.24) * h,
+                    f"{float(area):.1f} m²", ha="center", va="center",
+                    fontsize=area_fs, color="#1E293B", zorder=5)
 
     ax.add_patch(Rectangle((0, 0), L, W, facecolor="none", edgecolor="#0F172A",
                            lw=2.6, zorder=6))
@@ -1180,6 +1229,30 @@ def _page1(bundle: Dict[str, Any]) -> List[Any]:
     return story
 
 
+def _room_mix_phrase(rooms: List[Dict[str, Any]], zone: Optional[str] = None) -> str:
+    """Human list of room names with duplicate counts, e.g. 'Store / Buffer x4'."""
+    counts: Dict[str, int] = {}
+    for room in rooms or []:
+        if zone and room.get("zone") != zone:
+            continue
+        name = str(room.get("name") or room.get("role") or "Room").strip() or "Room"
+        counts[name] = counts.get(name, 0) + 1
+    if not counts:
+        return "Habitable rooms" if zone == "primary_habitable" else "Service rooms"
+    parts = [name if c == 1 else f"{name} x{c}" for name, c in counts.items()]
+    if len(parts) == 1:
+        return parts[0]
+    return ", ".join(parts[:-1]) + " and " + parts[-1]
+
+
+def _habitable_label(rooms: List[Dict[str, Any]]) -> str:
+    return _room_mix_phrase(rooms, "primary_habitable")
+
+
+def _buffer_label(rooms: List[Dict[str, Any]]) -> str:
+    return _room_mix_phrase(rooms, "buffer_service")
+
+
 def _page2(bundle: Dict[str, Any]) -> List[Any]:
     sun = bundle["sun_analysis"]
     design = bundle["design"]
@@ -1204,13 +1277,19 @@ def _page2(bundle: Dict[str, Any]) -> List[Any]:
     cardinal_full = {"N": "due North", "E": "due East", "S": "due South", "W": "due West"}.get(str(sun.get("recommended_cardinal")), "")
     side_phrase = {"front": "front side (top edge of the plan)", "back": "back side (bottom edge of the plan)",
                    "left": "left side", "right": "right side"}
+    proposed_rooms_page2 = layout.get("proposed_rooms") or []
+    hab_label = _habitable_label(proposed_rooms_page2)
+    buf_label = _buffer_label(proposed_rooms_page2)
+    hab_verb = "is" if "," not in hab_label and " and " not in hab_label else "are"
+    buf_verb = "is" if "," not in buf_label and " and " not in buf_label else "are"
+    key_side = {"front": "front (top) edge", "back": "back (bottom) edge", "left": "left edge", "right": "right edge"}
     story.append(_key_box(
         f"The sun rises at <b>{_clock(float(sun.get('sunrise_hour', 6)))}</b> and sets at "
         f"<b>{_clock(float(sun.get('sunset_hour', 18)))}</b>, reaching only <b>{_fmt(sun.get('peak_altitude_deg'), 1)}°</b> at midday. "
         f"For this {_clean(str(profile.get('climate_class', '')).replace('_', ' '))} climate the main windows should face "
-        f"<b>{_fmt(sun.get('recommended_orientation_deg'), 0)}° ({rec_card} — {cardinal_full})</b>. So Living Room and Bedroom sit on the "
-        f"<b>{_clean(side_phrase.get(exp_side, exp_side))}</b>, with Kitchen, Bathroom and Store as a buffer on the "
-        f"<b>{_clean(side_phrase.get(buffer_side, buffer_side))}</b>."))
+        f"<b>{_fmt(sun.get('recommended_orientation_deg'), 0)}° ({rec_card} – {cardinal_full})</b>. So {_clean(hab_label)} {hab_verb} on the "
+        f"<b>{_clean(key_side.get(exp_side, exp_side))}</b>, with {_clean(buf_label)} as a buffer on the "
+        f"<b>{_clean(key_side.get(buffer_side, buffer_side))}</b>."))
     story.append(Spacer(1, 3))
 
     story.append(_tiles([
@@ -1230,29 +1309,29 @@ def _page2(bundle: Dict[str, Any]) -> List[Any]:
     story.append(_png_image(_sun_and_compass(sun, design), CONTENT_W))
     story.append(_caption(
         "<b>Figure 2 — How to read it:</b> left, how high the sun climbs through the design day (yellow = daylight). Right, the "
-        "four sides of the shelter with the compass direction each faces and its sun score (higher = sunnier). The green arrow "
-        "marks the side that should carry the main windows; dots on the rim mark sunrise, midday and sunset."))
+        "four sides of the shelter with their compass direction and sun score (higher = sunnier); the green arrow marks the side "
+        "that should carry the main windows."))
 
     if profile.get("is_cold"):
         band_reason = (
-            f"Because this is a heating-dominated site, the habitable band (Living + Bedroom) is placed on the "
+            f"Because this is a heating-dominated site, the habitable band ({_clean(hab_label)}) is placed on the "
             f"{_clean(side_phrase.get(exp_side, exp_side))} facing {rec_card} ({_fmt(pref_az, 0)}° azimuth) so it captures "
             f"low-angle winter sun, while the {_clean(side_phrase.get(buffer_side, buffer_side))} hosts the service buffer "
-            f"against the cold, low-sun face."
+            f"({_clean(buf_label)}) against the cold, low-sun face."
         )
     elif profile.get("is_hot"):
         band_reason = (
             f"Because this is a cooling-dominated site, the recommended glazing orientation is due "
             f"{rec_card} ({_fmt(sun.get('recommended_orientation_deg'), 0)}°) to avoid direct solar gain. The habitable band "
-            f"(Living + Bedroom) is placed on the {_clean(side_phrase.get(exp_side, exp_side))} facing that direction "
+            f"({_clean(hab_label)}) is placed on the {_clean(side_phrase.get(exp_side, exp_side))} facing that direction "
             f"({_fmt(pref_az, 0)}° azimuth) so occupied rooms stay out of the strongest sun, while the "
-            f"{_clean(side_phrase.get(buffer_side, buffer_side))} acts as a thermal buffer on the opposite side."
+            f"{_clean(side_phrase.get(buffer_side, buffer_side))} hosts {_clean(buf_label)} as a thermal buffer on the opposite side."
         )
     else:
         band_reason = (
-            f"The habitable band (Living + Bedroom) is placed on the {_clean(side_phrase.get(exp_side, exp_side))} facing "
+            f"The habitable band ({_clean(hab_label)}) is placed on the {_clean(side_phrase.get(exp_side, exp_side))} facing "
             f"{rec_card} ({_fmt(pref_az, 0)}° azimuth) with the {_clean(side_phrase.get(buffer_side, buffer_side))} "
-            f"used as a service buffer."
+            f"used as a service buffer ({_clean(buf_label)})."
         )
     why = _clean(sun.get("recommendation_reason")).replace(" deg", "°").replace("->", "→")
     advice = _clean(sun.get("window_advice")).replace("~", "about ")
@@ -1270,7 +1349,7 @@ def _page2(bundle: Dict[str, Any]) -> List[Any]:
     plan_fig = _png_image(
         _floorplan_chart(
             layout.get("proposed_rooms") or [], L2, W2, "Recommended room layout (same walls)",
-            sun=sun, figsize=(2.85, 2.62), title_size=7.8, show_legend=True,
+            sun=sun, figsize=(2.85, 2.28), title_size=7.8, show_legend=True,
             glazed_note=f"Main windows: {rec_card} ({_fmt(sun.get('recommended_orientation_deg'), 0)}°)",
         ),
         CONTENT_W * 0.43,
@@ -1299,21 +1378,42 @@ def _page2(bundle: Dict[str, Any]) -> List[Any]:
         Paragraph("Area", STYLE["cell_head"]), Paragraph("Where it is placed", STYLE["cell_head"]),
         Paragraph("Why it is placed there", STYLE["cell_head"]),
     ]]
+    dense = len(proposed) > 6
+    name_style = STYLE["cell_dense_bold"] if dense else STYLE["cell_sm_bold"]
+    body_style = STYLE["cell_dense"] if dense else STYLE["cell_sm"]
     for room in proposed:
         rows.append([
-            Paragraph(_clean(room.get("name")), STYLE["cell_sm_bold"]),
-            Paragraph(_clean(str(room.get("zone", "")).replace("_", " ").title()), STYLE["cell_sm"]),
-            Paragraph(_fmt(room.get("area_m2"), 1, " m²"), STYLE["cell_sm"]),
-            Paragraph(_clean(room.get("zone_note", "")), STYLE["cell_sm"]),
-            Paragraph(_clean(guidance.get(room.get("role"), "")), STYLE["cell_sm"]),
+            Paragraph(_clean(room.get("name")), name_style),
+            Paragraph(_clean(str(room.get("zone", "")).replace("_", " ").title()), body_style),
+            Paragraph(_fmt(room.get("area_m2"), 1, " m²"), body_style),
+            Paragraph(_clean(room.get("zone_note", "")), body_style),
+            Paragraph(_clean(guidance.get(room.get("role"), "")), body_style),
         ])
-    story.append(_table(rows, [CONTENT_W * 0.115, CONTENT_W * 0.115, CONTENT_W * 0.075, CONTENT_W * 0.18, CONTENT_W * 0.515]))
+    story.append(_table(rows, [CONTENT_W * 0.115, CONTENT_W * 0.115, CONTENT_W * 0.075, CONTENT_W * 0.18, CONTENT_W * 0.515],
+                        vpad=0.8))
     story.append(Spacer(1, 2))
     story.append(_p(
         "<b>Plan convention:</b> viewed from above, “front” is the top edge (main-window side) and “back” the bottom edge. "
         "Outer walls and floor area stay the same; only the internal rooms and the glazing side change. Elmer models the "
         "shelter as <b>one air zone</b>, so room names describe layout, not separate room temperatures.", "note"))
     return story
+
+
+def _room_area_summary(rooms: List[Dict[str, Any]]) -> str:
+    """Compact area list that still names every room, grouping duplicates."""
+    groups: Dict[str, List[float]] = {}
+    for room in rooms or []:
+        name = str(room.get("name") or room.get("role") or "Room").strip() or "Room"
+        area = float(room.get("area_m2") or 0.0)
+        groups.setdefault(name, []).append(area)
+    parts: List[str] = []
+    for name, areas in groups.items():
+        if len(areas) == 1:
+            parts.append(f"{name} {areas[0]:.1f}")
+        else:
+            vals = " / ".join(f"{a:.1f}" for a in areas)
+            parts.append(f"{name} ×{len(areas)} ({vals})")
+    return ("; ".join(parts) + " m²") if parts else "No rooms"
 
 
 def _page3(bundle: Dict[str, Any]) -> List[Any]:
@@ -1334,6 +1434,10 @@ def _page3(bundle: Dict[str, Any]) -> List[Any]:
                      if abs(((float(design.get("orientation_deg", 0.0)) - c + 180.0) % 360.0) - 180.0) <= 45.0), "")
     footprint_area = float(footprint.get("area_m2") or (L * W))
     proposed_area = sum(float(r.get("area_m2") or 0.0) for r in proposed)
+    hab_label = _habitable_label(proposed)
+    buf_label = _buffer_label(proposed)
+    hab_verb = "is" if "," not in hab_label and " and " not in hab_label else "are"
+    buf_verb = "is" if "," not in buf_label and " and " not in buf_label else "are"
     story: List[Any] = []
 
     story.append(_p("Page 3  |  Existing vs Modified Floor Plan", "h1"))
@@ -1342,10 +1446,10 @@ def _page3(bundle: Dict[str, Any]) -> List[Any]:
         f"(floor area {_fmt(footprint_area, 2)} m²). Only the inside room layout and the side that carries the main windows "
         f"change — nothing is added outside the surveyed footprint.", "sub"))
     story.append(_key_box(
-        f"<b>Before:</b> the shelter as uploaded, with <b>{len(existing)}</b> space{'s' if len(existing) != 1 else ''} and its "
-        f"windows facing {old_deg}° ({old_card}). <b>After:</b> the same outer walls rearranged into <b>{len(proposed)}</b> rooms "
-        f"so that the Living Room and Bedroom sit on the sun-facing side and the Kitchen, Bathroom and Store shield the "
-        f"opposite side. Floor area is unchanged ({_fmt(proposed_area, 1)} of {_fmt(footprint_area, 1)} m² used)."))
+        f"<b>Before:</b> uploaded plan with <b>{len(existing)}</b> space{'s' if len(existing) != 1 else ''}, windows facing {old_deg}° ({old_card}). "
+        f"<b>After:</b> same outer walls with <b>{len(proposed)}</b> rooms re-zoned — {_clean(hab_label)} {hab_verb} on the sun-facing side, "
+        f"{_clean(buf_label)} {buf_verb} on the opposite side as a thermal buffer. Floor area used: "
+        f"{_fmt(proposed_area, 1)} of {_fmt(footprint_area, 1)} m²."))
     story.append(Spacer(1, 4))
 
     story.append(_tiles([
@@ -1360,20 +1464,24 @@ def _page3(bundle: Dict[str, Any]) -> List[Any]:
     existing_title = f"BEFORE · Existing plan ({len(existing)} space{'s' if len(existing) != 1 else ''})"
     proposed_title = f"AFTER · Modified plan ({len(proposed)} rooms)"
     ch_existing = _png_image(
-        _floorplan_chart(existing, L, W, existing_title, sun=None, figsize=(3.55, 2.95),
+        _floorplan_chart(existing, L, W, existing_title, sun=None, figsize=(3.55, 2.56),
                          glazed_note=f"Existing windows face {old_deg}° ({old_card})", show_legend=True,
                          flip_y=True, highlight_side="front", band_note="Amber edge = wall with existing main windows"),
         panel_w)
     ch_proposed = _png_image(
-        _floorplan_chart(proposed, L, W, proposed_title, sun=sun, figsize=(3.55, 2.95),
+        _floorplan_chart(proposed, L, W, proposed_title, sun=sun, figsize=(3.55, 2.56),
                          glazed_note=f"Main windows: {rec_card} ({rec_deg}°)", show_legend=True),
         panel_w)
+    cleaned_boundaries = any(r.get("boundary_normalised") for r in existing)
     cap_existing = _p(
-        "<b>Figure 3a — Before.</b> Rooms exactly as uploaded and reviewed, drawn with the same top edge as your file. "
-        f"The amber edge marks the wall that holds the existing main windows ({old_deg}°, {old_card}).", "caption")
+        f"<b>Figure 3a — Before.</b> All {len(existing)} uploaded room{'s' if len(existing) != 1 else ''}"
+        + (" (overlapping boxes re-fitted to clean, non-overlapping boundaries)" if cleaned_boundaries else "")
+        + f", top edge matching your file; the amber edge is the existing main-window wall ({old_deg}°, {old_card}).",
+        "caption")
     cap_proposed = _p(
-        "<b>Figure 3b — After.</b> Same outer walls and floor area, re-zoned. The amber edge marks the sun-facing side "
-        f"({rec_card}, {rec_deg}°); living and sleeping rooms sit next to it, service rooms buffer the far side.", "caption")
+        f"<b>Figure 3b — After.</b> Same outer walls and floor area, all {len(proposed)} room{'s' if len(proposed) != 1 else ''} kept and re-zoned: "
+        f"{_clean(hab_label)} at the sun-facing edge ({rec_card}, {rec_deg}°); {_clean(buf_label)} buffer the far side.",
+        "caption")
     pair = Table([[ch_existing, ch_proposed], [cap_existing, cap_proposed]], colWidths=[panel_w, panel_w])
     pair.setStyle(TableStyle([
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
@@ -1385,9 +1493,9 @@ def _page3(bundle: Dict[str, Any]) -> List[Any]:
     story.append(pair)
     story.append(Spacer(1, 2))
 
-    # Summary comparison table
-    ex_summary = "; ".join(f"{r.get('name')} — {_fmt(r.get('area_m2'), 1)} m²" for r in existing[:6])
-    pr_summary = "; ".join(f"{r.get('name')} — {_fmt(r.get('area_m2'), 1)} m²" for r in proposed[:6])
+    # Summary comparison table (every room is named; duplicates are grouped with all their areas).
+    ex_summary = _room_area_summary(existing)
+    pr_summary = _room_area_summary(proposed)
     pref_phrase = {"front": "front (top edge)", "back": "back (bottom edge)", "left": "left side",
                    "right": "right side"}.get(sun.get("preferred_side"), str(sun.get("preferred_side")))
     rows = [
@@ -1402,13 +1510,13 @@ def _page3(bundle: Dict[str, Any]) -> List[Any]:
         [Paragraph("Rooms", STYLE["cell_bold"]),
          Paragraph(_clean(ex_summary), STYLE["cell"]), Paragraph(_clean(pr_summary), STYLE["cell"])],
         [Paragraph("Sun-facing band", STYLE["cell_bold"]),
-         Paragraph("As uploaded (single undivided space, or provisional room labels from the plan)", STYLE["cell"]),
-         Paragraph(f"Living Room + Bedroom grouped on the {_clean(pref_phrase)} facing {rec_card}", STYLE["cell"])],
+         Paragraph("As uploaded plan", STYLE["cell"]),
+         Paragraph(_clean(f"{hab_label} on the {pref_phrase} facing {rec_card}"), STYLE["cell"])],
         [Paragraph("Buffer band", STYLE["cell_bold"]),
-         Paragraph("As uploaded", STYLE["cell"]),
-         Paragraph("Kitchen + Bathroom + Store on the opposite side as a thermal buffer", STYLE["cell"])],
+         Paragraph("As uploaded plan", STYLE["cell"]),
+         Paragraph(_clean(f"{buf_label} buffer the opposite side"), STYLE["cell"])],
     ]
-    story.append(_table(rows, [CONTENT_W * 0.18, CONTENT_W * 0.33, CONTENT_W * 0.49]))
+    story.append(_table(rows, [CONTENT_W * 0.18, CONTENT_W * 0.33, CONTENT_W * 0.49], vpad=0.8))
 
     story.append(_p("Proposed room schedule — areas add up to the footprint", "h2"))
     sched = [[
@@ -1426,16 +1534,16 @@ def _page3(bundle: Dict[str, Any]) -> List[Any]:
             Paragraph(_fmt(100.0 * area_v / footprint_area if footprint_area else None, 1, "%"), STYLE["cell"]),
         ])
     story.append(_table(sched, [CONTENT_W * 0.16, CONTENT_W * 0.15, CONTENT_W * 0.36, CONTENT_W * 0.14,
-                                CONTENT_W * 0.19], font_size=7.0))
+                                CONTENT_W * 0.19], font_size=6.3 if len(proposed) > 6 else 7.0,
+                        vpad=0.7 if len(proposed) > 6 else 1.3))
 
     story.append(_p("What changes and why", "h2"))
     mods = list(layout.get("modifications") or [])
     story.extend(_bullets(mods))
     story.append(Spacer(1, 1.5))
     story.append(_p(
-        "<b>Review note:</b> rooms found automatically on an uploaded plan (wall detection + plan labels) are provisional "
-        "until the architect checks them. If the uploaded plan is one open shelter, the before plan is drawn as one space; "
-        "the proposal adds the zoned room programme without changing the outer walls.", "note"))
+        "<b>Review note:</b> rooms detected on an uploaded plan are provisional until the architect checks them; "
+        "the outer walls stay unchanged, so the proposal always fits the surveyed plot.", "note"))
     return story
 
 

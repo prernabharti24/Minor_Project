@@ -1319,21 +1319,297 @@ def build_room_material_plan(
     return rooms
 
 
-def build_proposed_rooms(
+def _rect_overlap_area(a: Dict[str, Any], b: Dict[str, Any]) -> float:
+    ax0, ay0 = float(a.get("x_m", 0.0)), float(a.get("y_m", 0.0))
+    aw, ah = float(a.get("w_m", 0.0)), float(a.get("h_m", 0.0))
+    bx0, by0 = float(b.get("x_m", 0.0)), float(b.get("y_m", 0.0))
+    bw, bh = float(b.get("w_m", 0.0)), float(b.get("h_m", 0.0))
+    ox = max(0.0, min(ax0 + aw, bx0 + bw) - max(ax0, bx0))
+    oy = max(0.0, min(ay0 + ah, by0 + bh) - max(ay0, by0))
+    return ox * oy
+
+
+def _rooms_have_overlaps(rooms: List[Dict[str, Any]]) -> bool:
+    if len(rooms) < 2:
+        return False
+    for i, a in enumerate(rooms):
+        for b in rooms[i + 1:]:
+            if _rect_overlap_area(a, b) > 0.01:
+                return True
+    return False
+
+
+def _squarify_rects(weights: List[float], x: float, y: float, w: float, h: float) -> List[Tuple[float, float, float, float]]:
+    """Area-weighted squarified treemap partition of a rectangle.
+
+    Returns one ``(x, y, rw, rh)`` rectangle per weight, in the same order as
+    ``weights``.  The rectangles tile the input rectangle exactly (up to 1 mm
+    rounding) and keep room aspect ratios as close to square as possible.
+    """
+    n = len(weights)
+    if n == 0:
+        return []
+    if w <= 0 or h <= 0:
+        return [(x, y, max(0.0, w), max(0.0, h))] * n
+    safe = [max(1e-6, float(wt)) for wt in weights]
+    total = sum(safe)
+    scale = (w * h) / total
+    areas = [wt * scale for wt in safe]
+    rects: List[Optional[Tuple[float, float, float, float]]] = [None] * n
+    cx, cy, cw, ch = x, y, w, h
+
+    def _worst(row: List[float]) -> float:
+        s = sum(row)
+        side = min(cw, ch)
+        mx, mn = max(row), min(row)
+        if s <= 0 or mn <= 0 or side <= 0:
+            return 1e18
+        return max((side * side * mx) / (s * s), (s * s) / (side * side * mn))
+
+    idx = 0
+    while idx < n:
+        row = [areas[idx]]
+        j = idx + 1
+        while j < n:
+            trial = row + [areas[j]]
+            if _worst(trial) <= _worst(row):
+                row = trial
+                j += 1
+            else:
+                break
+        row_sum = sum(row)
+        if cw >= ch:
+            rw = row_sum / ch if ch > 0 else 0.0
+            yy = cy
+            for k, a in enumerate(row, start=idx):
+                rh = a / rw if rw > 0 else 0.0
+                rects[k] = (cx, yy, rw, rh)
+                yy += rh
+            cx += rw
+            cw -= rw
+        else:
+            rh = row_sum / cw if cw > 0 else 0.0
+            xx = cx
+            for k, a in enumerate(row, start=idx):
+                rw = a / rh if rh > 0 else 0.0
+                rects[k] = (xx, cy, rw, rh)
+                xx += rw
+            cy += rh
+            ch -= rh
+        idx = j
+    out: List[Tuple[float, float, float, float]] = []
+    for rect in rects:
+        rx, ry, rw, rh = rect or (x, y, w, h)
+        out.append((rx, ry, rw, rh))
+    return out
+
+
+def _apply_partition_rect(room: Dict[str, Any], rect: Tuple[float, float, float, float]) -> Dict[str, Any]:
+    """Write a clean, edge-aligned rectangle + polygon back onto a room dict."""
+    rx, ry, rw, rh = rect
+    x0 = round(rx, 3)
+    y0 = round(ry, 3)
+    x1 = round(rx + rw, 3)
+    y1 = round(ry + rh, 3)
+    if x1 <= x0:
+        x1 = round(x0 + 0.001, 3)
+    if y1 <= y0:
+        y1 = round(y0 + 0.001, 3)
+    w = round(x1 - x0, 3)
+    h = round(y1 - y0, 3)
+    room["x_m"], room["y_m"] = x0, y0
+    room["w_m"], room["h_m"] = w, h
+    room["area_m2"] = round(w * h, 2)
+    room["polygon_m"] = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+    room["centroid_m"] = [round(x0 + w / 2.0, 3), round(y0 + h / 2.0, 3)]
+    return room
+
+
+def clean_overlapping_rooms(rooms: List[Dict[str, Any]], length_m: float, width_m: float) -> List[Dict[str, Any]]:
+    """Re-fit overlapping detector/review rooms into a clean partition of the footprint.
+
+    Keeps every room (id, role, name, provenance) and preserves the reading
+    order of their original positions on the upload.  Non-overlapping reviewed
+    plans are returned unchanged.
+    """
+    if not rooms or not _rooms_have_overlaps(rooms):
+        return rooms
+    L, W = float(length_m), float(width_m)
+    weights = [max(1e-4, float(r.get("area_m2") or (float(r.get("w_m", 0.0)) * float(r.get("h_m", 0.0))))) for r in rooms]
+    # Reading order: left-to-right columns on landscape plans, top-to-bottom
+    # rows on portrait plans; y in uploaded rooms runs from the top edge.
+    def _pos(i: int) -> Tuple[float, float, int]:
+        r = rooms[i]
+        cx = float(r.get("x_m", 0.0)) + float(r.get("w_m", 0.0)) / 2.0
+        cy = float(r.get("y_m", 0.0)) + float(r.get("h_m", 0.0)) / 2.0
+        return (cx, cy, i) if L >= W else (cy, cx, i)
+
+    order = sorted(range(len(rooms)), key=_pos)
+    rects = _squarify_rects([weights[i] for i in order], 0.0, 0.0, L, W)
+    out: List[Optional[Dict[str, Any]]] = [None] * len(rooms)
+    for rect, orig_i in zip(rects, order):
+        room = dict(rooms[orig_i])
+        _apply_partition_rect(room, rect)
+        room["boundary_normalised"] = True
+        out[orig_i] = room
+    return [r for r in out if r is not None]
+
+
+def _clean_proposed_room_entry(r: Dict[str, Any], idx: int) -> Dict[str, Any]:
+    rr = dict(r)
+    rr["id"] = f"proposed_room_{idx + 1}"
+    rr["source_room_id"] = r.get("id")
+    rr["source"] = "proposed"
+    rr["zone"] = "primary_habitable" if rr.get("role") in ("living", "bedroom") else "buffer_service"
+    return rr
+
+
+def _build_proposed_rooms_from_existing(
+    existing: List[Dict[str, Any]],
     length_m: float,
     width_m: float,
     sun: Dict[str, Any],
     profile: Dict[str, Any],
     material_strategy: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """Zoned five-room programme in the unchanged outer footprint.
+    """Re-zone the uploaded rooms inside the unchanged footprint.
 
-    The preferred band (depth 55% of the footprint) sits against the favourable
-    solar side and holds the Living Room + Bedroom; the service band against the
-    harsh side buffers cold winds or solar heat with Kitchen, Bathroom and Store.
-    When ``material_strategy`` is supplied, each room also carries its sun
-    exposure, envelope material summary and property-based thermal rationale.
+    Every uploaded room is kept (same name/role and relative size) and placed
+    by its thermal role: living/bedroom in the preferred solar band, service
+    and store rooms in the buffer band on the opposite side.  If the upload has
+    fewer than five rooms, the missing standard programme rooms are added so an
+    under-described plan still gets a complete zoning proposal.
     """
+    L, W = float(length_m), float(width_m)
+    base: List[Dict[str, Any]] = []
+    for idx, r in enumerate(existing):
+        rr = _clean_proposed_room_entry(r, idx)
+        rr["_weight"] = max(0.05, float(r.get("area_m2") or (float(r.get("w_m", 0.0)) * float(r.get("h_m", 0.0)))))
+        base.append(rr)
+    avg_existing = (sum(r["_weight"] for r in base) / len(base)) if base else (L * W / 5.0)
+    present_roles = {r.get("role") for r in base}
+    for p in ROOM_PROGRAM:
+        if len(base) >= 5:
+            break
+        if p["role"] in present_roles:
+            continue
+        rr = {
+            "id": "",
+            "role": p["role"],
+            "name": p["name"],
+            "source": "proposed",
+            "zone": p["zone"],
+            "guidance": p.get("guidance", ""),
+        }
+        added = _clean_proposed_room_entry(rr, len(base))
+        added["_weight"] = max(0.05, avg_existing * (float(p.get("weight", 0.18)) / 0.2))
+        base.append(added)
+        present_roles.add(p["role"])
+
+    pref = str(sun.get("preferred_side") or "front")
+    buf_side = str(sun.get("buffer_side") or {"front": "back", "back": "front", "left": "right", "right": "left"}.get(pref, "back"))
+    side_word = {"front": "Front (top)", "back": "Back (bottom)", "left": "Left", "right": "Right"}
+    rec_card = str(sun.get("recommended_cardinal") or "").strip()
+    pref_note = f"{side_word.get(pref, pref)} band · sun-facing" + (f" ({rec_card})" if rec_card else "")
+    buf_note = f"{side_word.get(buf_side, buf_side)} band · buffer side"
+
+    hab = [r for r in base if r["zone"] == "primary_habitable"]
+    buf = [r for r in base if r["zone"] != "primary_habitable"]
+    rect_by_key: Dict[int, Tuple[float, float, float, float]] = {}
+
+    if hab and buf:
+        hab_weight = sum(r["_weight"] for r in hab)
+        total_weight = hab_weight + sum(r["_weight"] for r in buf)
+        band_frac = min(0.70, max(0.30, hab_weight / total_weight if total_weight > 0 else 0.55))
+        if pref in ("front", "back"):
+            band_d = W * band_frac
+            if pref == "front":
+                pref_rect = (0.0, W - band_d, L, band_d)
+                buf_rect = (0.0, 0.0, L, W - band_d)
+            else:
+                pref_rect = (0.0, 0.0, L, band_d)
+                buf_rect = (0.0, band_d, L, W - band_d)
+            horizontal = True
+        else:
+            band_w = L * band_frac
+            if pref == "right":
+                pref_rect = (L - band_w, 0.0, band_w, W)
+                buf_rect = (0.0, 0.0, L - band_w, W)
+            else:
+                pref_rect = (0.0, 0.0, band_w, W)
+                buf_rect = (band_w, 0.0, L - band_w, W)
+            horizontal = False
+
+        def _order_for_band(group: List[Dict[str, Any]], horizontal_band: bool) -> List[int]:
+            ids = list(range(len(group)))
+            if horizontal_band:
+                # Left-to-right across the facade; rooms without an upload
+                # position keep programme order and follow the mapped rooms.
+                return sorted(ids, key=lambda i: (
+                    group[i].get("x_m") is None, float(group[i].get("x_m") or 0.0),
+                    -(float(group[i].get("y_m") or 0.0)), i))
+            # For left/right bands keep top-to-bottom visual order: uploaded
+            # y runs from the top, proposed y runs from the rear (bottom).
+            return sorted(ids, key=lambda i: (
+                group[i].get("x_m") is None, -float(group[i].get("y_m") or 0.0),
+                float(group[i].get("x_m") or 0.0), i))
+
+        for group, rect, horizontal_band, note in ((hab, pref_rect, horizontal, pref_note),
+                                                   (buf, buf_rect, horizontal, buf_note)):
+            order = _order_for_band(group, horizontal_band)
+            rects = _squarify_rects([group[i]["_weight"] for i in order], *rect)
+            for rect_i, local_i in zip(rects, order):
+                room = group[local_i]
+                _apply_partition_rect(room, rect_i)
+                room["zone_note"] = note
+                rect_by_key[id(room)] = rect_i
+    else:
+        # Degenerate upload (all rooms in one zone): keep the cleaned partition.
+        weights = [r["_weight"] for r in base]
+        rects = _squarify_rects(weights, 0.0, 0.0, L, W)
+        for room, rect in zip(base, rects):
+            _apply_partition_rect(room, rect)
+            room["zone_note"] = pref_note if room["zone"] == "primary_habitable" else buf_note
+
+    guid_map = {p["role"]: p["guidance"] for p in ROOM_PROGRAM}
+    out: List[Dict[str, Any]] = []
+    for idx, room in enumerate(base):
+        room.pop("_weight", None)
+        room["guidance"] = guid_map.get(room.get("role", ""), "")
+        room.pop("x_norm", None); room.pop("y_norm", None)
+        room.pop("w_norm", None); room.pop("h_norm", None)
+        room.pop("polygon_norm", None); room.pop("centroid_norm", None)
+        out.append(room)
+    if material_strategy:
+        out = build_room_material_plan(out, L, W, sun, profile, material_strategy)
+    return out
+
+
+def build_proposed_rooms(
+    length_m: float,
+    width_m: float,
+    sun: Dict[str, Any],
+    profile: Dict[str, Any],
+    material_strategy: Optional[Dict[str, Any]] = None,
+    existing_rooms: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Zoned room programme in the unchanged outer footprint.
+
+    With no uploaded rooms this is the standard five-room programme: the
+    preferred band (55% of the footprint) sits against the favourable solar
+    side and holds the Living Room + Bedroom; the service band against the
+    harsh side buffers cold winds or solar heat with Kitchen, Bathroom and
+    Store.  When ``existing_rooms`` are supplied, every uploaded room is kept
+    and re-placed by the same solar zoning rule (missing standard rooms are
+    added only when the upload has fewer than five rooms).  When
+    ``material_strategy`` is supplied, each room also carries its sun exposure,
+    envelope material summary and property-based thermal rationale.
+    """
+    if existing_rooms:
+        return _build_proposed_rooms_from_existing(
+            existing_rooms, length_m, width_m, sun, profile, material_strategy
+        )
+
     preferred = sun["preferred_side"]
     habitable = [p for p in ROOM_PROGRAM if p["zone"] == "primary_habitable"]
     services = [p for p in ROOM_PROGRAM if p["zone"] == "buffer_service"]
@@ -1413,20 +1689,47 @@ def build_layout_plan(
 
     existing_rooms = normalise_reviewed_rooms(detected_rooms, L, W)
     existing_rooms = ensure_program_rooms(existing_rooms, L, W)
-    proposed_rooms = build_proposed_rooms(L, W, sun, profile, material_strategy)
+    existing_overlaps_cleaned = bool(_rooms_have_overlaps(existing_rooms))
+    if existing_overlaps_cleaned:
+        existing_rooms = clean_overlapping_rooms(existing_rooms, L, W)
+    proposed_rooms = build_proposed_rooms(
+        L, W, sun, profile, material_strategy,
+        existing_rooms=existing_rooms if detected_rooms else None,
+    )
 
     modifications: List[str] = []
     if detected_rooms:
-        modifications.append(
-            "Retained the uploaded floor plan's outer footprint; interior room assignments are reviewed against the solar zoning below."
-        )
+        if existing_overlaps_cleaned:
+            modifications.append(
+                f"Retained all {len(existing_rooms)} rooms from the uploaded floor plan; overlapping detector boxes were re-fitted into clean, non-overlapping boundaries inside the same outer footprint."
+            )
+        else:
+            modifications.append(
+                "Retained the uploaded floor plan's outer footprint; interior room assignments are reviewed against the solar zoning below."
+            )
     else:
         modifications.append(
             "No interior rooms were supplied from the upload, so the existing plan is evaluated as a single undivided "
             "open envelope and the proposal introduces the solar-zoned room programme inside the same outer footprint."
         )
+
+    def _band_names(zone: str) -> str:
+        counts: Dict[str, int] = {}
+        for rr in proposed_rooms:
+            if rr.get("zone") != zone:
+                continue
+            nm = str(rr.get("name") or rr.get("role") or "Room")
+            counts[nm] = counts.get(nm, 0) + 1
+        parts = [nm if c == 1 else f"{nm} x{c}" for nm, c in counts.items()]
+        if not parts:
+            return "Habitable rooms" if zone == "primary_habitable" else "Service rooms"
+        return ", ".join(parts[:-1]) + (" and " if len(parts) > 1 else "") + parts[-1]
+
+    hab_names = _band_names("primary_habitable")
+    buf_names = _band_names("buffer_service")
     modifications.append(
-        f"Living Room and Bedroom are grouped in the {sun['preferred_side']} band facing the favourable solar side ({sun['preferred_side']} azimuth {round(float(sun['facade_sides'][sun['preferred_side']]['azimuth_deg']),1)} deg)."
+        f"{hab_names} are grouped in the {sun['preferred_side']} band facing the favourable solar side "
+        f"({sun['preferred_side']} azimuth {round(float(sun['facade_sides'][sun['preferred_side']]['azimuth_deg']),1)} deg)."
     )
     buffer_reason = (
         "absorb cold winds before they reach habitable rooms"
@@ -1436,7 +1739,7 @@ def build_layout_plan(
         else "buffer seasonal heat and cold while acting as an entrance air-lock"
     )
     modifications.append(
-        f"Kitchen, Bathroom and Store form a service buffer on the {sun['buffer_side']} side to {buffer_reason}."
+        f"{buf_names} form a service buffer on the {sun['buffer_side']} side to {buffer_reason}."
     )
     if float(design.orientation_deg) % 360.0 != float(sun["recommended_orientation_deg"]):
         modifications.append(

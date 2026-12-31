@@ -74,6 +74,19 @@ function zoneClass(room: FloorPlanDetectedRoom): string {
   return 'bg-[#FBE7C6] border-earth text-earth';
 }
 
+function roomMix(rooms: FloorPlanDetectedRoom[], zone: 'primary_habitable' | 'buffer_service'): string {
+  const counts = new Map<string, number>();
+  for (const room of rooms) {
+    const roomZone = room.zone || (room.role === 'living' || room.role === 'bedroom' ? 'primary_habitable' : 'buffer_service');
+    if (roomZone !== zone) continue;
+    const name = (room.name || room.role || 'Room').trim() || 'Room';
+    counts.set(name, (counts.get(name) || 0) + 1);
+  }
+  const parts = Array.from(counts.entries()).map(([name, count]) => (count > 1 ? `${name} ×${count}` : name));
+  if (parts.length === 0) return zone === 'primary_habitable' ? 'Habitable rooms' : 'Service rooms';
+  return parts.join(', ');
+}
+
 const PlanPreview: React.FC<{
   rooms: FloorPlanDetectedRoom[];
   lengthM: number;
@@ -102,11 +115,19 @@ const PlanPreview: React.FC<{
           style={{ left: `${rect.left}%`, top: `${rect.top}%`, width: `${rect.width}%`, height: `${rect.height}%` }}
           title={`${room.name || room.role}${room.area_m2 != null ? ` — ${room.area_m2} m²` : ''}${room.zone_note ? ` (${room.zone_note})` : ''}`}
         >
-          <span className="text-[10px] font-bold leading-tight truncate max-w-full">
+          <span
+            className="font-bold leading-[1.05] max-w-full break-words px-0.5"
+            style={{ fontSize: rect.width < 16 ? 7 : rect.width < 26 ? 8 : 10 }}
+          >
             {room.name || room.role}
           </span>
-          {room.area_m2 != null && (
-            <span className="text-[9px] opacity-75 font-semibold">{room.area_m2} m²</span>
+          {room.area_m2 != null && rect.height >= 9 && (
+            <span
+              className="opacity-75 font-semibold leading-none"
+              style={{ fontSize: rect.width < 20 ? 7 : 9 }}
+            >
+              {room.area_m2} m²
+            </span>
           )}
         </div>
       ))}
@@ -422,11 +443,11 @@ export const LayoutPlanPanel: React.FC = () => {
           <div className="flex flex-wrap items-center gap-3 text-[10px] text-gray-600">
             <span className="inline-flex items-center space-x-1.5">
               <span className="inline-block w-3 h-3 rounded-sm bg-[#CFE8D0] border border-forest" />
-              Primary habitable band (Living, Bedroom) — favourable solar side: {sun.preferred_side}
+              Primary habitable band ({roomMix(plan.proposed_rooms, 'primary_habitable')}) — favourable solar side: {sun.preferred_side}
             </span>
             <span className="inline-flex items-center space-x-1.5">
               <span className="inline-block w-3 h-3 rounded-sm bg-[#FBE7C6] border border-earth" />
-              Buffer / service band (Kitchen, Bathroom, Store) — opposite side: {sun.buffer_side}
+              Buffer / service band ({roomMix(plan.proposed_rooms, 'buffer_service')}) — opposite side: {sun.buffer_side}
             </span>
           </div>
 
