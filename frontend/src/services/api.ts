@@ -723,7 +723,14 @@ export async function createArchitectProjectApi(input: CreateProjectInput): Prom
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Failed to create new project');
+    const error: Error & { status?: number; detail?: unknown } = new Error(
+      typeof err.detail === 'string' && err.detail
+        ? err.detail
+        : `Failed to create new project (${res.status})`
+    );
+    error.status = res.status;
+    error.detail = err.detail;
+    throw error;
   }
   return res.json();
 }

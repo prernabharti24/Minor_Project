@@ -229,7 +229,12 @@ interface ShelterContextType {
   authToken: string | null;
   currentProjectId: string | null;
   activeProjectSummary: ProjectSummary | null;
-  login: (token: string, user: User, rememberMe?: boolean) => Promise<void>;
+  login: (
+    token: string,
+    user: User,
+    rememberMe?: boolean,
+    options?: { navigate?: boolean }
+  ) => Promise<void>;
   logout: () => void;
   loadProject: (projectId: string) => Promise<ProjectDetailResponse>;
   createNewProject: (input: CreateProjectInput) => Promise<ProjectSummary>;
@@ -329,7 +334,12 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   }, []);
 
-  const login = async (token: string, user: User, rememberMe = true) => {
+  const login = async (
+    token: string,
+    user: User,
+    rememberMe = true,
+    options?: { navigate?: boolean }
+  ) => {
     setAuthToken(token, rememberMe);
     setAuthTokenState(token);
     try {
@@ -343,17 +353,16 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
         completed_projects: 0
       });
     }
-    setActivePage('workspace');
+    // The post-wizard auth gate keeps the user inside the design flow, so it
+    // asks login() not to navigate away to the workspace.
+    if (options?.navigate !== false) {
+      setActivePage('workspace');
+    }
   };
 
-  // Starting a design always requires an account: guests are sent to login
-  // first and continue straight into the design wizard after signing in.
+  // The design wizard is open to everyone: guests can complete all five steps
+  // and are only asked to authenticate when they create the shelter (Step 5).
   const startDesign = () => {
-    if (!currentUser && !authToken) {
-      setPendingDesignStart(true);
-      setActivePage('login');
-      return;
-    }
     setPendingDesignStart(false);
     setIsOnboardingOpen(true);
   };
@@ -487,7 +496,10 @@ export const ShelterProvider: React.FC<{ children: React.ReactNode }> = ({ child
         glazing_id: created.glazing_id,
         advanced_settings: created.advanced_settings || DEFAULT_SHELTER.advanced_settings,
         status: created.status,
-        floorplan_id: created.floorplan_id,
+        // The project endpoint may not re-link a floor plan uploaded before
+        // sign-in; keep the wizard's analyzed floor-plan id so review/analysis
+        // continuity is preserved after authentication.
+        floorplan_id: created.floorplan_id ?? currentDesign.floorplan_id,
         created_at: created.created_at,
         updated_at: created.updated_at
       });
