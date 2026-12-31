@@ -26,9 +26,15 @@ import {
   Plus
 } from 'lucide-react';
 import { analyzeFloorPlanApi, saveFloorPlanMeasurementsApi } from '../../services/api';
-import type { FloorPlanAnalysisResponse } from '../../types';
+import type { FloorPlanAnalysisResponse, CreateProjectInput } from '../../types';
 import { FloorPlanAIPanel } from './FloorPlanAIPanel';
 import { RoomReviewEditor } from './RoomReviewEditor';
+import { LoginPage } from '../auth/LoginPage';
+
+// Session-storage backup of the completed wizard payload while the guest
+// authenticates. The primary copy lives in React state/context; this protects
+// against an unexpected reload or remount during the auth hand-off.
+const PENDING_DRAFT_STORAGE_KEY = 'aashray_pending_shelter_draft';
 import {
   SEARCHABLE_CITIES,
   searchLocations,
@@ -49,7 +55,9 @@ export const OnboardingWizard: React.FC = () => {
     refreshLayoutPlan,
     reviewedRooms,
     setReviewedRooms,
-    clearAnalysis
+    clearAnalysis,
+    authToken,
+    createNewProject
   } = useShelter();
 
   // Search & Geolocation States
@@ -96,6 +104,15 @@ export const OnboardingWizard: React.FC = () => {
   const [dimensionsApplied, setDimensionsApplied] = useState<boolean>(false);
   const [showAiPreview, setShowAiPreview] = useState<boolean>(false);
   const [floorPlanAiMode, setFloorPlanAiMode] = useState<'auto' | 'cv' | 'off'>('auto');
+
+  // Step 5 guest auth-gate + shelter creation state. Declared with the other
+  // hooks (before the `if (!isOnboardingOpen) return null` early return) so the
+  // hook order stays stable across open/closed renders.
+  const [isAuthGateOpen, setIsAuthGateOpen] = useState<boolean>(false);
+  const [isCreating, setIsCreating] = useState<boolean>(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+  const createInFlightRef = useRef<boolean>(false);
+  const pendingDraftRef = useRef<CreateProjectInput | null>(null);
 
   // Handle Search Input with Debounce
   useEffect(() => {
@@ -459,6 +476,136 @@ export const OnboardingWizard: React.FC = () => {
     setStep(1);
     // The standalone Design Studio page is gone — go straight to simulation.
     setActivePage('simulation');
+  };
+
+  // ── Step 5: authenticated shelter creation with guest auth gate ──────────
+  // Guests can finish all five steps; only "Create My Shelter" requires a
+  // session. The wizard stays mounted while the existing Login/Sign Up screen
+  // is shown as an overlay, so every local wizard state (step, floor-plan
+  // analysis, material picks, calibration, …) is preserved. The gate/creation
+  // state hooks are declared with the other hooks above.
+
+  // Build the exact payload for the authenticated shelter/project creation API
+  // from the design accumulated across the five wizard steps.
+  const buildProjectInput = (): CreateProjectInput => {
+    const d = currentDesign;
+    return {
+      name: (d.name || '').trim() || 'Community Shelter',
+      location_id: d.location_id,
+      shelter_type: d.shelter_type || 'Community Shelter',
+      length_m: Number(d.length_m),
+      width_m: Number(d.width_m),
+      height_m: Number(d.height_m),
+      orientation_deg: Number(d.orientation_deg),
+      wall_material_id: d.wall_material_id,
+      roof_material_id: d.roof_material_id,
+      insulation_id: d.insulation_id,
+      window_count: d.window_count,
+      window_width_m: d.window_width_m,
+      window_height_m: d.window_height_m,
+      glazing_id: d.glazing_id,
+      advanced_settings: d.advanced_settings,
+      floorplan_id: d.floorplan_id,
+      status: 'in_progress'
+    };
+  };
+
+  const stashPendingDraft = (draft: CreateProjectInput) => {
+    pendingDraftRef.current = draft;
+    try {
+      sessionStorage.setItem(
+        PENDING_DRAFT_STORAGE_KEY,
+        JSON.stringify({ draft, savedAt: Date.now() })
+      );
+    } catch {
+      // sessionStorage can be unavailable (private mode); the in-memory ref
+      // and the context design still preserve the data.
+    }
+  };
+
+  const readStoredDraft = (): CreateProjectInput | null => {
+    try {
+      const raw = sessionStorage.getItem(PENDING_DRAFT_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { draft?: CreateProjectInput };
+      return parsed?.draft ?? null;
+    } catch {
+      return null;
+    }
+  };
+
+  const clearPendingDraft = () => {
+    pendingDraftRef.current = null;
+    try {
+      sessionStorage.removeItem(PENDING_DRAFT_STORAGE_KEY);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  // Calls the existing authenticated POST /workspace/projects endpoint via the
+  // context. The in-flight ref guarantees a single creation request even if
+  // the control is activated twice (double click / StrictMode).
+  const executeShelterCreation = async (draft: CreateProjectInput) => {
+    if (createInFlightRef.current) return;
+    createInFlightRef.current = true;
+    setIsCreating(true);
+    setCreateError(null);
+    try {
+      await createNewProject(draft);
+      clearPendingDraft();
+      setIsAuthGateOpen(false);
+      // Preserve the original post-wizard behaviour: close the modal, reset
+      // the step and enter the simulation workspace with the new shelter.
+      handleFinish();
+    } catch (err) {
+      const e = err as { status?: number; message?: string };
+      if (e?.status === 401) {
+        // Expired/invalid token: retain the draft and ask for sign-in again;
+        // the gate's success callback retries creation automatically.
+        stashPendingDraft(draft);
+        setCreateError('Your session has expired. Please sign in again to create your shelter.');
+        setIsAuthGateOpen(true);
+      } else {
+        setCreateError(
+          e?.message || 'Could not create your shelter. Please review the details and try again.'
+        );
+      }
+    } finally {
+      createInFlightRef.current = false;
+      setIsCreating(false);
+    }
+  };
+
+  const handleCreateMyShelter = () => {
+    if (createInFlightRef.current || isCreating) return;
+    setCreateError(null);
+    const draft = buildProjectInput();
+    if (authToken) {
+      // Already authenticated — create directly, no auth screen.
+      void executeShelterCreation(draft);
+    } else {
+      // Guest: safely store the completed wizard payload, then reveal the
+      // existing Login / Sign Up screen as a gate over the mounted wizard.
+      stashPendingDraft(draft);
+      setIsAuthGateOpen(true);
+    }
+  };
+
+  // Invoked by the reused LoginPage after a successful login or registration.
+  const handleAuthGateSuccess = () => {
+    const draft = pendingDraftRef.current ?? readStoredDraft() ?? buildProjectInput();
+    stashPendingDraft(draft);
+    // Reveal the wizard's creating state; the gate re-opens automatically if
+    // the creation call reports an expired session (401).
+    setIsAuthGateOpen(false);
+    void executeShelterCreation(draft);
+  };
+
+  const handleAuthGateCancel = () => {
+    setIsAuthGateOpen(false);
+    setCreateError(null);
+    // Keep the stashed draft and all wizard state so the guest can retry.
   };
 
   const handleNextStep = () => {
@@ -830,7 +977,22 @@ export const OnboardingWizard: React.FC = () => {
   const printedConflict = floorPlanAnalysis?.printed_dimensions?.conflict || null;
 
   return (
-    <div className="fixed inset-0 z-50 overflow-y-auto bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+    <>
+      {/* Post-wizard authentication gate: reuses the existing Login/Sign Up
+          screen as a full-screen overlay. The wizard stays mounted underneath,
+          so every entered value and local wizard state is preserved. */}
+      {isAuthGateOpen && (
+        <div className="fixed inset-0 z-[70] overflow-y-auto">
+          <LoginPage
+            embedded
+            onAuthSuccess={handleAuthGateSuccess}
+            onCancel={handleAuthGateCancel}
+            gateError={createError}
+          />
+        </div>
+      )}
+
+      <div className="fixed inset-0 z-50 overflow-y-auto bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
       <div className="relative bg-white w-full max-w-2xl sm:max-w-3xl rounded-3xl shadow-2xl border border-[#E0DED3] overflow-hidden animate-in fade-in zoom-in-95 duration-200">
         
         {/* ============================================================== */}
@@ -1931,6 +2093,25 @@ export const OnboardingWizard: React.FC = () => {
 
         </div>
 
+        {/* Creation / authentication error (keeps the wizard and its data intact) */}
+        {createError && !isAuthGateOpen && (
+          <div
+            role="alert"
+            className="mx-5 sm:mx-7 mb-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-semibold text-red-700 flex items-start gap-2"
+          >
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span className="flex-1">{createError}</span>
+            <button
+              type="button"
+              onClick={() => setCreateError(null)}
+              className="text-red-400 hover:text-red-600 transition-colors shrink-0"
+              aria-label="Dismiss error"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
         {/* ============================================================== */}
         {/* MODAL FOOTER                                                   */}
         {/* ============================================================== */}
@@ -1972,17 +2153,31 @@ export const OnboardingWizard: React.FC = () => {
             </button>
           ) : (
             <button
-              onClick={handleFinish}
-              className="flex items-center space-x-2 px-7 py-2.5 rounded-2xl bg-[#075C55] hover:bg-[#05463E] text-white font-bold text-sm shadow-lg hover:shadow-xl transition-all active:scale-95"
+              id="create-my-shelter-btn"
+              type="button"
+              onClick={handleCreateMyShelter}
+              disabled={isCreating || isAuthGateOpen}
+              aria-busy={isCreating}
+              className="flex items-center space-x-2 px-7 py-2.5 rounded-2xl bg-[#075C55] hover:bg-[#05463E] text-white font-bold text-sm shadow-lg hover:shadow-xl transition-all active:scale-95 disabled:opacity-70 disabled:cursor-not-allowed disabled:active:scale-100"
             >
-              <Sparkles className="w-4 h-4 text-solar" />
-              <span>Create My Shelter</span>
+              {isCreating ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Creating Shelter…</span>
+                </>
+              ) : (
+                <>
+                  <Sparkles className="w-4 h-4 text-solar" />
+                  <span>Create My Shelter</span>
+                </>
+              )}
             </button>
           )}
 
         </div>
 
       </div>
-    </div>
+      </div>
+    </>
   );
 };

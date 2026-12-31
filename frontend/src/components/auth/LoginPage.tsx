@@ -108,11 +108,18 @@ const InputField: React.FC<InputFieldProps> = ({
 
 // ─── Login Form ──────────────────────────────────────────────────────────────
 
-interface LoginFormProps {
+interface AuthGateFormProps {
+  /** True when the form is rendered inside the post-wizard authentication gate. */
+  embedded?: boolean;
+  /** Called after the session is established so the wizard can finish creation. */
+  onAuthSuccess?: () => void;
+}
+
+interface LoginFormProps extends AuthGateFormProps {
   onSwitchToSignup: () => void;
 }
 
-const LoginForm: React.FC<LoginFormProps> = ({ onSwitchToSignup }) => {
+const LoginForm: React.FC<LoginFormProps> = ({ onSwitchToSignup, embedded = false, onAuthSuccess }) => {
   const { setActivePage, login, resumeDesignAfterLogin } = useShelter();
   const [fields, setFields] = useState<LoginFields>({ email: '', password: '', rememberMe: false });
   const [showPassword, setShowPassword] = useState(false);
@@ -150,11 +157,29 @@ const LoginForm: React.FC<LoginFormProps> = ({ onSwitchToSignup }) => {
       if (res.ok) {
         const data = await res.json();
         if (data?.token && data?.user) {
-          await login(data.token, data.user, fields.rememberMe);
+          await login(
+            data.token,
+            data.user,
+            fields.rememberMe,
+            embedded ? { navigate: false } : undefined
+          );
         } else if (data?.token) {
           if (fields.rememberMe) localStorage.setItem('aashray_token', data.token);
           else sessionStorage.setItem('aashray_token', data.token);
         }
+
+        // Post-wizard authentication gate: remain inside the design flow and
+        // hand control back to the wizard, which creates the shelter with all
+        // the data collected across the five steps.
+        if (embedded) {
+          setNotice({
+            type: 'success',
+            message: 'Login successful! Creating your shelter…',
+          });
+          onAuthSuccess?.();
+          return;
+        }
+
         // If the user came here from "Start Design", continue straight into
         // the design wizard instead of stopping at the workspace.
         const resumeDesign = resumeDesignAfterLogin();
@@ -318,11 +343,12 @@ const LoginForm: React.FC<LoginFormProps> = ({ onSwitchToSignup }) => {
 
 // ─── Sign Up Form ─────────────────────────────────────────────────────────────
 
-interface SignupFormProps {
+interface SignupFormProps extends AuthGateFormProps {
   onSwitchToLogin: () => void;
 }
 
-const SignupForm: React.FC<SignupFormProps> = ({ onSwitchToLogin }) => {
+const SignupForm: React.FC<SignupFormProps> = ({ onSwitchToLogin, embedded = false, onAuthSuccess }) => {
+  const { login } = useShelter();
   const [fields, setFields] = useState<SignupFields>({
     fullName: '',
     email: '',
@@ -375,6 +401,20 @@ const SignupForm: React.FC<SignupFormProps> = ({ onSwitchToLogin }) => {
 
       if (res.ok) {
         const data = await res.json().catch(() => ({}));
+
+        // Post-wizard gate: the registration endpoint issues a session token
+        // for the new account, so authenticate immediately and continue to
+        // shelter creation without forcing a separate login step.
+        if (embedded && data?.token && data?.user) {
+          await login(data.token, data.user, true, { navigate: false });
+          setNotice({
+            type: 'success',
+            message: data?.message || 'Account created successfully! Creating your shelter…',
+          });
+          onAuthSuccess?.();
+          return;
+        }
+
         setNotice({
           type: 'success',
           message: data?.message || 'Account created successfully! You can now log in.',
@@ -542,26 +582,53 @@ const SignupForm: React.FC<SignupFormProps> = ({ onSwitchToLogin }) => {
 
 // ─── Main LoginPage ───────────────────────────────────────────────────────────
 
-export const LoginPage: React.FC = () => {
+export interface LoginPageProps {
+  /**
+   * Embedded mode renders the same screen as an authentication gate over the
+   * shelter wizard, instead of the standalone /login route.
+   */
+  embedded?: boolean;
+  /** Invoked after a successful login or registration in embedded mode. */
+  onAuthSuccess?: () => void;
+  /** Invoked when the user dismisses the gate (Home / back) in embedded mode. */
+  onCancel?: () => void;
+  /** Optional creation/session error surfaced above the auth tabs in gate mode. */
+  gateError?: string | null;
+}
+
+export const LoginPage: React.FC<LoginPageProps> = ({
+  embedded = false,
+  onAuthSuccess,
+  onCancel,
+  gateError = null,
+}) => {
   const { setActivePage, pendingDesignStart, cancelDesignIntent } = useShelter();
   const [activeTab, setActiveTab] = useState<TabType>('login');
+
+  const handleHomeClick = () => {
+    if (embedded) {
+      // Close the gate and return to the still-mounted wizard with all data intact.
+      onCancel?.();
+      return;
+    }
+    cancelDesignIntent();
+    setActivePage('home');
+  };
 
   return (
     /*
      * Full-viewport standalone layout — Navbar/Footer are hidden when on
-     * this page, so the card fills the entire screen height.
+     * this page, so the card fills the entire screen height. The same markup
+     * is reused for the post-wizard authentication gate (embedded mode).
      */
     <div className="relative min-h-screen w-full flex items-center justify-center bg-[#032B25] px-4 py-8 sm:py-10 lg:py-12">
 
-      {/* ── Floating Home Button (top-left) ─────────────────────────── */}
+      {/* ── Floating Home / Back Button (top-left) ──────────────────── */}
       <button
         id="floating-home-btn"
-        onClick={() => {
-          cancelDesignIntent();
-          setActivePage('home');
-        }}
-        title="Back to Homepage"
-        aria-label="Back to Homepage"
+        onClick={handleHomeClick}
+        title={embedded ? 'Back to shelter design' : 'Back to Homepage'}
+        aria-label={embedded ? 'Back to shelter design' : 'Back to Homepage'}
         className="
           fixed top-4 left-4 z-50
           flex items-center gap-2
@@ -660,17 +727,41 @@ export const LoginPage: React.FC = () => {
             <div className="mx-auto mt-3 w-14 h-0.5 rounded-full bg-[#F36B21]" />
           </div>
 
-          {pendingDesignStart && (
+          {embedded && gateError && (
+            <div
+              role="alert"
+              className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-semibold text-red-700 flex items-start gap-2"
+            >
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{gateError}</span>
+            </div>
+          )}
+
+          {embedded ? (
             <div
               role="status"
               className="mb-5 rounded-xl border border-[#C8DFC3] bg-[#EAF2E8] px-4 py-3 text-xs font-semibold text-[#075C55] flex items-start gap-2"
             >
               <CheckCircle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>
-                Please log in or create an account to start designing your shelter. You'll continue
-                straight to the design steps after signing in.
+                Your five-step shelter design is complete. Log in or create an account to create
+                your shelter — all of your entered details and orientation choices have been saved
+                and will be used automatically.
               </span>
             </div>
+          ) : (
+            pendingDesignStart && (
+              <div
+                role="status"
+                className="mb-5 rounded-xl border border-[#C8DFC3] bg-[#EAF2E8] px-4 py-3 text-xs font-semibold text-[#075C55] flex items-start gap-2"
+              >
+                <CheckCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>
+                  Please log in or create an account to start designing your shelter. You'll continue
+                  straight to the design steps after signing in.
+                </span>
+              </div>
+            )
           )}
 
           {/* ── Tabs ─────────────────────────────────── */}
@@ -720,7 +811,11 @@ export const LoginPage: React.FC = () => {
               hidden={activeTab !== 'login'}
             >
               {activeTab === 'login' && (
-                <LoginForm onSwitchToSignup={() => setActiveTab('signup')} />
+                <LoginForm
+                  onSwitchToSignup={() => setActiveTab('signup')}
+                  embedded={embedded}
+                  onAuthSuccess={onAuthSuccess}
+                />
               )}
             </div>
 
@@ -731,7 +826,11 @@ export const LoginPage: React.FC = () => {
               hidden={activeTab !== 'signup'}
             >
               {activeTab === 'signup' && (
-                <SignupForm onSwitchToLogin={() => setActiveTab('login')} />
+                <SignupForm
+                  onSwitchToLogin={() => setActiveTab('login')}
+                  embedded={embedded}
+                  onAuthSuccess={onAuthSuccess}
+                />
               )}
             </div>
           </div>
